@@ -8,6 +8,8 @@ import { runSequence } from './seq.js'
 import { startStream, stopStream, streamStatus, latestFrames, latestFramesRaw } from './stream.js'
 import { composeGrid } from './grid.js'
 import { getMode, setMode, listModes } from './mode.js'
+import { readForegroundControls } from './uia.js'
+import { formatForegroundControls } from './controls.js'
 
 const text = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] }
 
@@ -71,6 +73,23 @@ export function createTools(ctx, config) {
         shot.unchanged ? '（画面与上一张相同，复用文件）' : '',
         backendNote,
       ].filter(Boolean).join('\n')
+    },
+  })
+
+  const controlsTool = defineTool({
+    name: 'screen_controls',
+    description: '读取当前前台窗口的 UI Automation 控件快照（只读，不改焦点）。截图看不清按钮文字、分不清相邻控件、或不确定焦点在哪个输入框时，用它补充语义；截图仍是主路径，不替代 screen_shot。'
+      + '返回窗口标题、控件名和类型、屏幕物理像素矩形，以及是否可用/聚焦。每次都是新快照，不保留控件 ID；前台窗口切走就会读到另一个窗口。'
+      + '自绘界面、游戏或未暴露无障碍的窗口可能读不到，这时继续用截图。',
+    parameters: {
+      maxElements: { type: 'number', description: '最多返回多少条控件，默认 120，范围 1–300' },
+      maxDepth: { type: 'number', description: 'UI Automation 树最大深度，默认 10，范围 0–20（0 只看直接子控件）' },
+    },
+    output: text,
+    timeoutMs: 15000,
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      return formatForegroundControls(await readForegroundControls(args))
     },
   })
 
@@ -389,7 +408,7 @@ export function createTools(ctx, config) {
   })
 
   return [
-    shotTool, clickTool, moveTool, dragTool, scrollTool,
+    shotTool, controlsTool, clickTool, moveTool, dragTool, scrollTool,
     typeTool, keyTool, hotkeyTool, seqTool,
     streamStartTool, streamStopTool, streamFramesTool,
     modeTool,
