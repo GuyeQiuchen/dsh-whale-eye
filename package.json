@@ -1,0 +1,56 @@
+{
+  "name": "dsh-whale-eye",
+  "version": "0.1.0",
+  "description": "Projectable, continuous screen eyes and hands for DeepSeek Harness: screenshots with exact pixel-to-screen mapping, precise clicks by image or screen coordinates, multi-step action sequences and 5fps continuous capture.",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "screen",
+    "screenshot",
+    "input",
+    "windows"
+  ],
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.2",
+    "@deepseek-ai/schemastery": "~3.18.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "koffi": "3.3.8"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GuyeQiuchen/dsh-whale-eye.git"
+  },
+  "homepage": "https://github.com/GuyeQiuchen/dsh-whale-eye#readme",
+  "bugs": {
+    "url": "https://github.com/GuyeQiuchen/dsh-whale-eye/issues"
+  }
+}
