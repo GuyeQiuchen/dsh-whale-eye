@@ -303,7 +303,7 @@ export function grab(options = {}) {
   }
 }
 
-/** 整屏截图（按当前后端，默认模式还会做去重）。 */
+/** 整屏截图（按当前后端，默认会做去重）。 */
 export function grabScreen(options = {}) {
   return grab({ ...options, name: options.name || 'screen' })
 }

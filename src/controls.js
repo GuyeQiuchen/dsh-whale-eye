@@ -28,6 +28,30 @@ function integer(value) {
   return Number.isFinite(n) ? Math.round(n) : 0
 }
 
+/** 把 screen_controls 返回的控件变成 screen_click(ref) 可用的 U 编号索引。 */
+export function buildControlRefs(controls = []) {
+  const refs = new Map()
+  ;(Array.isArray(controls) ? controls : []).forEach((control, index) => {
+    const width = Number(control?.width)
+    const height = Number(control?.height)
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return
+    const x = Number(control?.x)
+    const y = Number(control?.y)
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return
+    const id = `U${index + 1}`
+    refs.set(id, {
+      id,
+      kind: 'uia',
+      name: oneLine(control?.name, 100),
+      type: oneLine(control?.type || 'Control', 40),
+      x: Math.round(x + width / 2),
+      y: Math.round(y + height / 2),
+      rect: { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) },
+    })
+  })
+  return refs
+}
+
 export function formatForegroundControls(payload) {
   if (!payload || payload.ok === false) {
     const error = oneLine(payload?.error || '未知错误', 200)
@@ -59,11 +83,11 @@ export function formatForegroundControls(payload) {
     if (control?.enabled === false) state.push('禁用')
     if (control?.focused === true) state.push('聚焦')
     lines.push(
-      `${indent}${index + 1}. ${label}  (x=${integer(control?.x)}, y=${integer(control?.y)}, w=${integer(control?.width)}, h=${integer(control?.height)})`
+      `${indent}U${index + 1}. ${label}  (x=${integer(control?.x)}, y=${integer(control?.y)}, w=${integer(control?.width)}, h=${integer(control?.height)})`
         + (state.length ? `  ${state.join(' ')}` : ''),
     )
   })
-  lines.push('坐标是屏幕物理像素；控件来自 UI Automation 快照，点击前先用 screen_shot 确认')
+  lines.push('坐标是屏幕物理像素；U 编号可以给 screen_click 的 ref 直接点击中心；控件来自 UI Automation 快照，操作前先看画面确认')
   return lines.join('\n')
 }
 

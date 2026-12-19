@@ -3,17 +3,20 @@ import { defineTool } from './runtime.js'
 import { grabScreen, grabScreenNative, grabFrameRgb, saveFramePng, pickCaptureSize, getCaptureBackendInfo } from './capture.js'
 import { describeMapping } from './mapping.js'
 import { clickAt, moveTo, dragFromTo, scrollAt, typeString, pressKeyName, hotkeyCombo } from './input.js'
-import { windowHandleByTitle, focusWindow, screenMetrics } from './win32.js'
+import { windowHandleByTitle, focusWindow, screenMetrics, foregroundWindow } from './win32.js'
 import { runSequence } from './seq.js'
 import { startStream, stopStream, streamStatus, latestFrames, latestFramesRaw } from './stream.js'
 import { composeGrid } from './grid.js'
 import { pickProcessFrames } from './process-frames.js'
 import { getMode, setMode, listModes } from './mode.js'
 import { readForegroundControls, runControlActions } from './uia.js'
+import { readScreenText } from './ocr.js'
+import { normalizeOcrOptions, buildOcrElements, formatOcrSection } from './look.js'
 import { framesChanged, receiptOutput, saveImageFromPng } from './receipt.js'
 import {
   CONTROL_ACTIONS,
   MAX_CONTROL_STEPS,
+  buildControlRefs,
   formatForegroundControls,
   formatControlActResult,
   normalizeActionOptions,
@@ -47,6 +50,32 @@ export function createTools(ctx, config) {
   /** 最近一次截图/动作用的映射；给截图坐标换算用。不落盘，只取映射。 */
   let last = null
 
+  /** 每个会话最近一次 screen_controls 的控件编号，给 screen_click(ref) 用。不落盘，也不跨会话。 */
+  const controlRefsBySession = new WeakMap()
+  let fallbackControlRefs = null
+
+  function sessionObject(exec) {
+    const session = exec?.agent?.session
+    return session && (typeof session === 'object' || typeof session === 'function') ? session : null
+  }
+
+  function rememberControlRefs(exec, refs, windowTitle) {
+    const entry = { refs, windowTitle: windowTitle ?? null, at: Date.now() }
+    const session = sessionObject(exec)
+    if (session) controlRefsBySession.set(session, entry)
+    else fallbackControlRefs = entry
+  }
+
+  function resolveControlRef(exec, id) {
+    const session = sessionObject(exec)
+    const entry = session ? controlRefsBySession.get(session) : fallbackControlRefs
+    if (!entry) return { error: '还没有可用的控件表，请先调用 screen_controls' }
+    const key = String(id ?? '').trim().toUpperCase()
+    const ref = entry.refs.get(key)
+    if (!ref) return { error: `找不到控件编号 ${key || '（空）'}；请用最近一次 screen_controls 的 U 编号` }
+    return { ref, entry }
+  }
+
   const ensureMapping = () => {
     if (!last) {
       const f = grabFrameRgb()
@@ -72,7 +101,7 @@ export function createTools(ctx, config) {
     }
   }
 
-  /** 动作后的回执：默认模式给一张单帧，连续模式给一张帧网格；画面没变时不附图。 */
+  /** 动作后的回执：备选模式（fallback/default）给一张单帧，连续模式给一张帧网格；画面没变时不附图。 */
   async function observeAction(exec, beforeFrame, actionName) {
     if (getMode().observe === 'grid') {
       const ob = await observeContinuous(actionName)
@@ -121,18 +150,21 @@ export function createTools(ctx, config) {
   const shotTool = defineTool({
     name: 'screen_shot',
     description: '截主屏一帧，并把截图直接作为图片附在结果里（当前模型路由不支持图片输入时，只回文件路径）。默认等比缩到最多 1280x720（省 token）；'
-      + '默认模式下走四等分拼接（native=true），也可显式 native（按 nativeScale 压缩：默认 1.5 → 1280×720，也可 2 → 960×540、3 → 640×360），'
+      + '是否四等分拼接由当前模式决定：continuous（当前默认）直接缩放当前帧，fallback/default 走四等分拼接（native=true）；也可显式 native:true/false。native 模式按 nativeScale 压缩（默认 1.5 → 1280×720，也可 2 → 960×540、3 → 640×360），'
       + '图上坐标乘 scale 就是屏幕坐标。读坐标按原图的绝对像素读；如果图片预览被压过，先按 原图宽/预览宽 换算回原图再乘 scale。'
       + '用坐标操作前必须看一眼这张图；放大看细节时先把放大图位置除回放大倍数。'
+      + '传 ocr:true 时，同时返回这一帧的 Windows OCR 文字（编号、中心点、矩形），文字是图片的加强，不读取控件；控件读取用 screen_controls。'
       + '图片已经随结果返回，不用再调用 read_image；只有结果里只有路径时才需要读。'
       + '本会话建议 reasoningEffort 开 low/medium：动作类任务开 high 会让每步先想很久，反而拖慢操作。',
     parameters: {
       force: { type: 'boolean', description: '画面没变也强制重新截图（默认复用未变的上一张）' },
-      native: { type: 'boolean', description: '四等分截图拼成完整屏幕再压缩（默认按当前模式：default 开、continuous 关）' },
+      native: { type: 'boolean', description: '是否四等分拼成完整屏幕再压缩（不传按当前模式：continuous 关，fallback/default 开）' },
       nativeScale: { type: 'number', description: 'native 模式的压缩比：1.5=1280×720（默认）、2=960×540、3=640×360、1=1920×1080' },
+      ocr: { type: 'boolean', description: '同时返回整屏 OCR 文字作为图片的加强，默认 false；不读取控件' },
+      maxOcrLines: { type: 'number', description: 'ocr:true 时最多返回多少行 OCR 文字，默认 40，范围 1–100' },
     },
     output: receiptOutput,
-    timeoutMs: 60000,
+    timeoutMs: 90000,
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const native = args.native ?? getMode().native
@@ -143,6 +175,26 @@ export function createTools(ctx, config) {
       const d = describeMapping(shot.mapping)
       const info = getCaptureBackendInfo()
       const backendNote = info.backend === 'gdi' && info.dxgiError ? `后端已回退 gdi（dxgi：${info.dxgiError}）` : ''
+      let ocrText = ''
+      if (args.ocr === true) {
+        // OCR 用原生分辨率，避免 1280 缩略图把小字认歪；返回给模型的仍是 shot 这张图。
+        const options = normalizeOcrOptions(args)
+        let ocrShot = null
+        try {
+          ocrShot = grabScreenNative({ name: 'shot-ocr', scale: 1, forceImage: true })
+        } catch {
+          ocrShot = null
+        }
+        const ocrImage = ocrShot ?? shot
+        const ocr = await readScreenText(ocrImage.path)
+        const elements = buildOcrElements({
+          ocrLines: ocr.ok ? ocr.lines : [],
+          mapping: ocrImage.mapping,
+          maxOcrLines: options.maxOcrLines,
+          ocrTotal: ocr.total,
+        })
+        ocrText = `\n${formatOcrSection({ ocr, elements })}`
+      }
       const textOut = [
         `截图: ${shot.path}`,
         `图像: ${shot.imageW}x${shot.imageH}  屏幕: ${shot.screenW}x${shot.screenH}`,
@@ -150,7 +202,7 @@ export function createTools(ctx, config) {
         `映射: ${d.formula.imageToScreen}`,
         shot.unchanged ? '（画面与上一张相同，复用文件）' : '',
         backendNote,
-      ].filter(Boolean).join('\n')
+      ].filter(Boolean).join('\n') + ocrText
       const image = await attachPng(exec, shot.path, 'screen-shot')
       return image ? { text: textOut, image } : { text: textOut }
     },
@@ -158,8 +210,8 @@ export function createTools(ctx, config) {
 
   const controlsTool = defineTool({
     name: 'screen_controls',
-    description: '读取当前前台窗口的 UI Automation 控件快照（只读，不改焦点）。截图看不清按钮文字、分不清相邻控件、或不确定焦点在哪个输入框时，用它补充语义；截图仍是主路径，不替代 screen_shot。'
-      + '返回窗口标题、控件名和类型、屏幕物理像素矩形，以及是否可用/聚焦。每次都是新快照，不保留控件 ID；前台窗口切走就会读到另一个窗口。'
+    description: '读取当前前台窗口的 UI Automation 控件快照（只读，不改焦点），是操作的补充。截图看不清按钮文字、分不清相邻控件、或不确定焦点在哪个输入框时，用它补充语义；截图仍是主路径，不替代 screen_shot。'
+      + '返回窗口标题、控件名和类型、屏幕物理像素矩形，以及是否可用/聚焦；每行带 U 编号，可以拿给 screen_click 的 ref 直接点击控件中心。每次都是新快照，不保留旧控件 ID；前台窗口切走就会读到另一个窗口。'
       + '自绘界面、游戏或未暴露无障碍的窗口可能读不到，这时继续用截图。',
     parameters: {
       maxElements: { type: 'number', description: '最多返回多少条控件，默认 300，范围 1–300' },
@@ -168,8 +220,10 @@ export function createTools(ctx, config) {
     output: text,
     timeoutMs: 15000,
     isConcurrencySafe: () => true,
-    async execute(args) {
-      return formatForegroundControls(await readForegroundControls(args))
+    async execute(args, exec) {
+      const payload = await readForegroundControls(args)
+      rememberControlRefs(exec, payload.ok ? buildControlRefs(payload.controls) : new Map(), payload.ok ? payload.window?.title : null)
+      return formatForegroundControls(payload)
     },
   })
 
@@ -336,18 +390,19 @@ export function createTools(ctx, config) {
 
   const clickTool = defineTool({
     name: 'screen_click',
-    description: '点击屏幕上的一个位置。坐标二选一：x/y（屏幕物理像素）或 imgX/imgY（最近一张截图的像素，插件自动换算）。'
+    description: '点击屏幕上的一个位置。可先 screen_controls 拿到控件编号，再用 ref（如 U1）点击它的中心；也可以直接给坐标，x/y（屏幕物理像素）或 imgX/imgY（最近一张截图的像素，插件自动换算），ref 与坐标只能选一种。'
       + '打开文件/文件夹/程序用双击（count=2），双击要落在图标主体（中心）上，点边缘或文字间隙可能不响应；'
       + '选中、切换、点按钮用单击（count=1）。'
       + '播放/提交/打开这类触发动作只点一次，点完先看反馈再决定要不要补；重复点击会误触"播放后才出现"的按钮（上一集/暂停/悬停控件）。'
       + '给了 window（窗口标题片段）会先把该窗口切到前台再点，避免点到被别的窗口盖住的位置。'
-      + '点后自动回执（observe=false 可关）：默认模式附一张单帧图片，连续模式附一张点后帧网格图片；图片直接随结果返回，不用再调 read_image。画面没变只回文字。',
+      + '点后自动回执（observe=false 可关）：连续模式（当前默认）附一张点后帧网格图片，备选模式（fallback/default）附一张单帧图片；图片直接随结果返回，不用再调 read_image。画面没变只回文字。',
     parameters: {
       ...pointParams(),
+      ref: { type: 'string', description: '最近一次 screen_controls 的控件编号，如 U1；按控件中心点击，和 x/y/imgX/imgY 只能选一种' },
       button: { type: 'string', enum: ['left', 'right', 'middle'], description: '鼠标键，默认 left' },
       count: { type: 'number', description: '点击次数，默认 1；打开文件/文件夹用 2' },
       window: { type: 'string', description: '点击前先把该窗口切到前台（标题片段）' },
-      observe: { type: 'boolean', description: '点后自动回执，默认 true（连续模式给帧网格，默认模式给单帧图片）' },
+      observe: { type: 'boolean', description: '点后自动回执，默认 true（连续模式给帧网格，备选模式给单帧图片）' },
     },
     output: receiptOutput,
     timeoutMs: 60000,
@@ -358,12 +413,30 @@ export function createTools(ctx, config) {
         if (!w) return { text: `未找到窗口「${args.window}」，未点击` }
         if (!focusWindow(w.handle ?? w)) return { text: `窗口「${args.window}」没能切到前台，未点击（避免点到别的窗口）` }
       }
+      let clickArgs = args
+      let refNote = ''
+      if (args.ref !== undefined) {
+        if (['x', 'y', 'imgX', 'imgY'].some((key) => args[key] !== undefined)) {
+          return { text: 'ref 和 x/y/imgX/imgY 只能选一种，未点击' }
+        }
+        const resolved = resolveControlRef(exec, args.ref)
+        if (resolved.error) return { text: resolved.error }
+        const current = foregroundWindow()
+        const currentTitle = current?.title ?? null
+        if (resolved.entry.windowTitle && currentTitle !== null && resolved.entry.windowTitle !== currentTitle) {
+          return { text: `控件编号 ${resolved.ref.id} 来自窗口「${resolved.entry.windowTitle}」，当前前台是「${currentTitle}」，画面可能已变；请重新 screen_controls，未点击` }
+        }
+        const { x, y } = resolved.ref
+        clickArgs = { ...args, x, y, imgX: undefined, imgY: undefined }
+        const name = resolved.ref.name ? ` "${resolved.ref.name}"` : ''
+        refNote = `（${resolved.ref.id}：${resolved.ref.type}${name}，中心 (${x}, ${y})）`
+      }
       const { mapping } = ensureMapping()
       const before = args.observe === false ? null : tryGrabFrameRgb()
-      const p = clickAt(mapping, args, { button: args.button, count: args.count })
-      if (args.observe === false) return { text: `已点击 (${p.x}, ${p.y})，来源=${p.source}` }
+      const p = clickAt(mapping, clickArgs, { button: args.button, count: args.count })
+      if (args.observe === false) return { text: `已点击 (${p.x}, ${p.y})，来源=${p.source}${refNote}` }
       const receipt = await observeAction(exec, before, 'click')
-      return receiptResult(`已点击 (${p.x}, ${p.y})，来源=${p.source}`, receipt)
+      return receiptResult(`已点击 (${p.x}, ${p.y})，来源=${p.source}${refNote}`, receipt)
     },
   })
 
@@ -616,7 +689,7 @@ export function createTools(ctx, config) {
 
   const modeTool = defineTool({
     name: 'screen_mode',
-    description: '查询或切换工作模式：default（四合一拼接，单帧最完整）、continuous（DXGI 整屏连续采集，点后给过程网格）。'
+    description: '查询或切换工作模式：continuous（DXGI 整屏连续采集，当前默认，点后给过程网格）或 default（备选四合一拼接，内部同 fallback；单帧最完整）。'
       + '切换立即生效，影响 screen_shot 的默认方式、screen_click 的点后观察方式与 screen_stream_start 的默认帧率。',
     parameters: {
       mode: { type: 'string', enum: ['default', 'continuous'], description: '要切到的模式；不填只查询' },

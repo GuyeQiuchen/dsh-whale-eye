@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   normalizeControlLimits,
+  buildControlRefs,
   formatForegroundControls,
   DEFAULT_MAX_ELEMENTS,
   DEFAULT_MAX_DEPTH,
@@ -34,9 +35,22 @@ test('前台控件格式化保留层级、矩形和状态', () => {
   })
   assert.ok(out.includes('前台窗口: 记事本 - test.txt（notepad.exe / Notepad）'))
   assert.ok(out.includes('控件 2 个:'))
-  assert.match(out, /^1\. Button "保存"  \(x=10, y=20, w=30, h=40\)  禁用 聚焦$/m)
-  assert.match(out, /^  2\. Edit "文本区"  \(x=5, y=50, w=100, h=200\)$/m)
-  assert.ok(out.includes('点击前先用 screen_shot 确认'))
+  assert.match(out, /^U1\. Button "保存"  \(x=10, y=20, w=30, h=40\)  禁用 聚焦$/m)
+  assert.match(out, /^  U2\. Edit "文本区"  \(x=5, y=50, w=100, h=200\)$/m)
+  assert.ok(out.includes('U 编号可以给 screen_click 的 ref'))
+})
+
+test('控件编号能解析成 screen_click 的中心坐标', () => {
+  const refs = buildControlRefs([
+    { name: '播放', type: 'Button', x: 100, y: 200, width: 40, height: 20 },
+    { name: '坏控件', type: 'Button', x: 0, y: 0, width: 0, height: 0 },
+  ])
+  assert.equal(refs.size, 1)
+  assert.deepEqual(refs.get('U1'), {
+    id: 'U1', kind: 'uia', name: '播放', type: 'Button', x: 120, y: 210,
+    rect: { x: 100, y: 200, width: 40, height: 20 },
+  })
+  assert.equal(refs.get('U2'), undefined)
 })
 
 test('控件达到上限时标明截断', () => {
@@ -69,7 +83,7 @@ test('控件名和标题里的空白与超长内容被压平', () => {
     controls: [{ name: `  保存\n\t文件  `, type: 'Button', x: 0, y: 0, width: 1, height: 1, depth: 0 }],
   })
   assert.ok(out.includes('前台窗口: a b'))
-  assert.ok(out.includes('1. Button "保存 文件"'))
+  assert.ok(out.includes('U1. Button "保存 文件"'))
   const longOut = formatForegroundControls({
     ok: true,
     window: { title: long },
