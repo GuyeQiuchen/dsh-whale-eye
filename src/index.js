@@ -15,7 +15,7 @@ import { setMode, getMode } from './mode.js'
 
 export const name = 'dsh-whale-eye'
 
-export const inject = ['tools']
+export const inject = ['tools', 'attachments']
 
 const DEFAULTS = {
   shotDir: '',
@@ -26,7 +26,7 @@ const DEFAULTS = {
 export const Config = hasHostRuntime
   ? z.object({
     shotDir: z.string().description('截图存哪里，默认系统临时目录下的 dsh-whale-eye/shots'),
-    observeDelayMs: z.number().default(1000).description('点击后等多久再截图确认（毫秒），窗口渲染慢的程序可调大'),
+    observeDelayMs: z.number().default(1000).description('动作后等多久再取画面回执（毫秒），窗口渲染慢的程序可调大'),
     mode: z.string().default('default').description('工作模式：default 四合一拼接 / continuous DXGI 连续采集（点后给过程网格）；运行中可用 screen_mode 工具切换'),
   })
   : undefined

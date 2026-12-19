@@ -1,7 +1,7 @@
 {
   "name": "dsh-whale-eye",
-  "version": "0.2.0",
-  "description": "Projectable, continuous screen eyes and hands for DeepSeek Harness: screenshots with exact pixel-to-screen mapping, foreground UI Automation controls, precise clicks by image or screen coordinates, multi-step action sequences and 5fps continuous capture.",
+  "version": "0.3.0",
+  "description": "Projectable, continuous screen eyes and hands for DeepSeek Harness: screenshots with exact pixel-to-screen mapping, foreground UI Automation controls and control-step actions, precise clicks by image or screen coordinates, multi-step action sequences, direct screenshot receipts and 5fps continuous capture.",
   "type": "module",
   "main": "src/index.js",
   "exports": {

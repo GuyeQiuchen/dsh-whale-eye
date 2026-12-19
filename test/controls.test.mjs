@@ -5,6 +5,11 @@ import {
   formatForegroundControls,
   DEFAULT_MAX_ELEMENTS,
   DEFAULT_MAX_DEPTH,
+  MAX_CONTROL_STEPS,
+  DEFAULT_CONTROL_STEP_DELAY_MS,
+  validateControlSteps,
+  normalizeActionOptions,
+  formatControlActResult,
 } from '../src/controls.js'
 
 test('控件读取默认值和边界', () => {
@@ -71,4 +76,96 @@ test('控件名和标题里的空白与超长内容被压平', () => {
     controls: [{ name: long, type: 'Button', x: 0, y: 0, width: 1, height: 1, depth: 0 }],
   })
   assert.ok(longOut.includes('…'))
+})
+
+test('控件动作参数规范化并保留目标字段', () => {
+  const steps = validateControlSteps([
+    { action: 'setValue', target: { name: '输入框', type: 'Edit' }, value: '你好' },
+    { action: 'invoke', target: { name: '保存', nth: 0 } },
+    { action: 'wait', ms: 50 },
+  ])
+  assert.equal(steps.length, 3)
+  assert.deepEqual(steps[0], {
+    action: 'setValue',
+    target: { name: '输入框', type: 'Edit' },
+    value: '你好',
+  })
+  assert.deepEqual(steps[1], {
+    action: 'invoke',
+    target: { name: '保存', nth: 0 },
+  })
+  assert.deepEqual(steps[2], { action: 'wait', ms: 50 })
+  assert.deepEqual(validateControlSteps([{ action: 'wait' }])[0], { action: 'wait', ms: 300 })
+})
+
+test('控件动作参数拒绝空批次、未知动作和无效目标', () => {
+  assert.throws(() => validateControlSteps(null), /非空数组/)
+  assert.throws(() => validateControlSteps([]), /非空数组/)
+  assert.throws(
+    () => validateControlSteps(Array.from({ length: MAX_CONTROL_STEPS + 1 }, () => ({ action: 'wait' }))),
+    /最多 20 步/,
+  )
+  assert.throws(() => validateControlSteps([{ action: 'click', target: { name: '确定' } }]), /action 不支持/)
+  assert.throws(() => validateControlSteps([{ action: 'invoke' }]), /缺少 target/)
+  assert.throws(() => validateControlSteps([{ action: 'invoke', target: {} }]), /至少要写/)
+  assert.throws(() => validateControlSteps([{ action: 'invoke', target: { name: '' } }]), /缺少 target\.name/)
+  assert.throws(() => validateControlSteps([{ action: 'invoke', target: { name: '确定', nth: -1 } }]), /nth/)
+  assert.throws(
+    () => validateControlSteps([{ action: 'setValue', target: { name: '输入框' }, value: 123 }]),
+    /字符串 value/,
+  )
+  assert.throws(() => validateControlSteps([{ action: 'wait', ms: 'later' }]), /ms 必须是数字/)
+})
+
+test('动作间隔默认值和边界', () => {
+  assert.deepEqual(normalizeActionOptions({}), { stepDelayMs: DEFAULT_CONTROL_STEP_DELAY_MS })
+  assert.deepEqual(normalizeActionOptions({ stepDelayMs: -5 }), { stepDelayMs: 0 })
+  assert.deepEqual(normalizeActionOptions({ stepDelayMs: 9999 }), { stepDelayMs: 2000 })
+  assert.deepEqual(normalizeActionOptions({ stepDelayMs: '80' }), { stepDelayMs: 80 })
+})
+
+test('动作成功只返回一行', () => {
+  const out = formatControlActResult({
+    ok: true,
+    completed: 3,
+    steps: 3,
+    window: { title: 'Whale Eye WPF Test' },
+  })
+  assert.equal(out, '控件操作完成：3 步')
+})
+
+test('动作失败给出失败步骤、控件路径、聚焦节点和截图', () => {
+  const out = formatControlActResult({
+    ok: false,
+    completed: 1,
+    steps: 3,
+    failedStep: 2,
+    action: 'invoke',
+    error: '找不到匹配的控件',
+    errorCode: 'TARGET_NOT_FOUND',
+    target: { name: '保存', type: 'Button', nth: 0 },
+    window: { title: '记事本', process: 'notepad.exe', class: 'Notepad' },
+    nodePath: [
+      { type: 'Window', name: '记事本' },
+      { type: 'Button', name: '保存', automationId: 'save' },
+    ],
+    focusPath: [{ type: 'Edit', name: '正文' }],
+    screenshot: 'C:\\shots\\fail.png',
+  })
+  assert.match(out, /^控件操作失败（第 2 步 invoke）：找不到匹配的控件$/m)
+  assert.ok(out.includes('目标: name=保存 type=Button nth=0'))
+  assert.ok(out.includes('当前窗口: 记事本（notepad.exe / Notepad）'))
+  assert.ok(out.includes('失败控件路径: Window "记事本" > Button "保存" id=save'))
+  assert.ok(out.includes('当前聚焦: Edit "正文"'))
+  assert.ok(out.includes('已完成 1 步'))
+  assert.ok(out.includes('当前画面: C:\\shots\\fail.png'))
+})
+
+test('前台控件格式化显示 automationId', () => {
+  const out = formatForegroundControls({
+    ok: true,
+    window: { title: '窗口' },
+    controls: [{ name: '保存', type: 'Button', automationId: 'save', x: 1, y: 2, width: 3, height: 4, depth: 0 }],
+  })
+  assert.ok(out.includes('1. Button "保存" id=save  (x=1, y=2, w=3, h=4)'))
 })
