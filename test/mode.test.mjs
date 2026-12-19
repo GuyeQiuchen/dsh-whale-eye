@@ -3,14 +3,14 @@ import assert from 'node:assert/strict'
 import { setMode, getMode, listModes, DEFAULT_MODE } from '../src/mode.js'
 import { getCaptureBackendInfo } from '../src/capture.js'
 
-test('默认模式是 continuous，行为字段齐全', () => {
-  assert.equal(DEFAULT_MODE, 'continuous')
+test('默认模式是 fallback，行为字段齐全', () => {
+  assert.equal(DEFAULT_MODE, 'fallback')
   const m = getMode()
-  assert.equal(m.name, 'continuous')
-  assert.equal(m.backend, 'dxgi')
-  assert.equal(m.native, false)
-  assert.equal(m.observe, 'grid')
-  assert.equal(m.frames, 'grid')
+  assert.equal(m.name, 'fallback')
+  assert.equal(m.backend, 'gdi')
+  assert.equal(m.native, true)
+  assert.equal(m.observe, 'shot')
+  assert.equal(m.frames, 'list')
 })
 
 test('切到 continuous 会切后端（DXGI 探不通时落到备选并带原因）', () => {

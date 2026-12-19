@@ -1,5 +1,5 @@
 /**
- * 两种工作模式：连续（默认）/ 备选。
+ * 两种工作模式：连续 / 备选（默认）。
  *
  * 每个模式决定四件事：
  *   backend  —— 单帧与连续采集用哪个截图后端（gdi / dxgi）
@@ -7,12 +7,12 @@
  *   fps      —— screen_stream_start 不带 fps 参数时的默认帧率
  *   observe / frames —— 点后给帧网格还是单帧、取帧给网格还是列表
  *
- * 连续（continuous）：DXGI 整屏连续采集，点后给一段帧网格（看得见过程），默认启用。
- * 备选（fallback）  ：四合一拼接，GDI 后端。只在 DXGI 不可用时自动生效。
+ * 连续（continuous）：DXGI 整屏连续采集，点后给一段帧网格（看得见过程）。
+ * 备选（fallback）  ：四合一拼接，GDI 后端，默认启用；DXGI 不可用时 continuous 也会落到这里。
  */
 import { setCaptureBackend, probeDxgi } from './capture.js'
 
-export const DEFAULT_MODE = 'continuous'
+export const DEFAULT_MODE = 'fallback'
 
 export const MODES = {
   continuous: { label: '连续', backend: 'dxgi', native: false, fps: 5, observe: 'grid', frames: 'grid', note: 'DXGI 整屏连续采集，点后给过程网格' },
@@ -21,7 +21,7 @@ export const MODES = {
   default: { label: '备选', backend: 'gdi', native: true, fps: 5, observe: 'shot', frames: 'list', note: '四合一拼接，单帧最完整；DXGI 不可用时自动接管' },
 }
 
-let current = 'continuous'
+let current = 'fallback'
 let fellBackFrom = null
 let fallbackReason = null
 

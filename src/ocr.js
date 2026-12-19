@@ -10,10 +10,11 @@ const execFileAsync = promisify(execFile)
 const OCR_TIMEOUT_MS = 15000
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 
-const POWERSHELL_SCRIPT = String.raw`param([string]$ImagePath)
+const POWERSHELL_SCRIPT = String.raw`param([string]$ImagePath, [int]$CropX = 0, [int]$CropY = 0, [int]$CropWidth = 0, [int]$CropHeight = 0, [double]$Scale = 1)
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
+$cropPath = $null
 
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
@@ -33,6 +34,31 @@ function Await($operation, [Type]$type) {
 }
 
 try {
+    if ($CropWidth -gt 0 -and $CropHeight -gt 0) {
+        Add-Type -AssemblyName System.Drawing
+        $source = [System.Drawing.Image]::FromFile($ImagePath)
+        try {
+            $factor = if ($Scale -gt 1) { $Scale } else { 1 }
+            $targetW = [int][math]::Max(1, [math]::Round($CropWidth * $factor))
+            $targetH = [int][math]::Max(1, [math]::Round($CropHeight * $factor))
+            $bitmap = New-Object System.Drawing.Bitmap -ArgumentList $targetW, $targetH
+            try {
+                $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+                try {
+                    $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                    $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+                    $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+                    $srcRect = New-Object System.Drawing.Rectangle -ArgumentList $CropX, $CropY, $CropWidth, $CropHeight
+                    $dstRect = New-Object System.Drawing.Rectangle -ArgumentList 0, 0, $targetW, $targetH
+                    $graphics.DrawImage($source, $dstRect, $srcRect, [System.Drawing.GraphicsUnit]::Pixel)
+                } finally { $graphics.Dispose() }
+                $cropPath = Join-Path ([System.IO.Path]::GetTempPath()) ("whale-eye-ocr-" + [guid]::NewGuid().ToString('N') + ".png")
+                $bitmap.Save($cropPath, [System.Drawing.Imaging.ImageFormat]::Png)
+            } finally { $bitmap.Dispose() }
+        } finally { $source.Dispose() }
+        $ImagePath = $cropPath
+    }
+
     $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImagePath)) ([Windows.Storage.StorageFile])
     $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
     $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
@@ -89,6 +115,7 @@ try {
 
     try { $bitmap.Dispose() } catch { }
     try { $stream.Dispose() } catch { }
+    if ($cropPath) { Remove-Item -LiteralPath $cropPath -Force -ErrorAction SilentlyContinue }
 
     [pscustomobject]@{
         ok = $true
@@ -98,6 +125,7 @@ try {
         error = $null
     } | ConvertTo-Json -Depth 5 -Compress
 } catch {
+    if ($cropPath) { Remove-Item -LiteralPath $cropPath -Force -ErrorAction SilentlyContinue }
     [pscustomobject]@{
         ok = $false
         language = $null
@@ -130,7 +158,8 @@ export function parseOcrOutput(stdout) {
 
 /**
  * 对一张已经落盘的 PNG 做 Windows OCR。
- * 返回的坐标是图片像素；调用方再按屏幕映射换算。
+ * options.crop 是图片像素矩形；options.scale 是裁剪后的放大倍数。
+ * 返回的行坐标是裁剪、放大后那张图里的像素；调用方用 cropOcrMapping 换回屏幕。
  */
 export async function readScreenText(imagePath, options = {}) {
   if (process.platform !== 'win32') {
@@ -146,9 +175,22 @@ export async function readScreenText(imagePath, options = {}) {
     const scriptPath = join(dir, 'ocr.ps1')
     await writeFile(scriptPath, `\uFEFF${POWERSHELL_SCRIPT}`, 'utf8')
 
+    const psArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, imagePath]
+    const crop = options.crop
+    if (crop) {
+      const int = (value) => Math.round(Number(value))
+      psArgs.push(
+        '-CropX', String(int(crop.x)),
+        '-CropY', String(int(crop.y)),
+        '-CropWidth', String(int(crop.width)),
+        '-CropHeight', String(int(crop.height)),
+      )
+      const scale = Number(options.scale)
+      if (Number.isFinite(scale) && scale > 1) psArgs.push('-Scale', String(scale))
+    }
     const { stdout } = await execFileAsync(
       'powershell.exe',
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, imagePath],
+      psArgs,
       {
         encoding: 'utf8',
         windowsHide: true,

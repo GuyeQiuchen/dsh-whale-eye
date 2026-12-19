@@ -11,7 +11,16 @@ import { pickProcessFrames } from './process-frames.js'
 import { getMode, setMode, listModes } from './mode.js'
 import { readForegroundControls, runControlActions } from './uia.js'
 import { readScreenText } from './ocr.js'
-import { normalizeOcrOptions, buildOcrElements, formatOcrSection } from './look.js'
+import {
+  normalizeOcrOptions,
+  validateOcrRegion,
+  ocrRegionToScreenRect,
+  screenRectToOcrRect,
+  cropOcrMapping,
+  pickOcrCropScale,
+  buildOcrElements,
+  formatOcrSection,
+} from './look.js'
 import { framesChanged, receiptOutput, saveImageFromPng } from './receipt.js'
 import {
   CONTROL_ACTIONS,
@@ -150,18 +159,29 @@ export function createTools(ctx, config) {
   const shotTool = defineTool({
     name: 'screen_shot',
     description: '截主屏一帧，并把截图直接作为图片附在结果里（当前模型路由不支持图片输入时，只回文件路径）。默认等比缩到最多 1280x720（省 token）；'
-      + '是否四等分拼接由当前模式决定：continuous（当前默认）直接缩放当前帧，fallback/default 走四等分拼接（native=true）；也可显式 native:true/false。native 模式按 nativeScale 压缩（默认 1.5 → 1280×720，也可 2 → 960×540、3 → 640×360），'
+      + '是否四等分拼接由当前模式决定：fallback/default（当前默认）走四等分拼接（native=true），continuous 直接缩放当前帧；也可显式 native:true/false。native 模式按 nativeScale 压缩（默认 1.5 → 1280×720，也可 2 → 960×540、3 → 640×360），'
       + '图上坐标乘 scale 就是屏幕坐标。读坐标按原图的绝对像素读；如果图片预览被压过，先按 原图宽/预览宽 换算回原图再乘 scale。'
       + '用坐标操作前必须看一眼这张图；放大看细节时先把放大图位置除回放大倍数。'
-      + '传 ocr:true 时，同时返回这一帧的 Windows OCR 文字（编号、中心点、矩形），文字是图片的加强，不读取控件；控件读取用 screen_controls。'
+      + '传 ocr:true 时必须同时给 ocrRegion（当前截图的 imgX/imgY/width/height，只识别这一块）；插件自动换算到原生分辨率、裁剪并按需放大，返回这块区域的 OCR 文字（编号、中心点、矩形，屏幕坐标）。文字是图片的加强，不读取控件；控件读取用 screen_controls。'
       + '图片已经随结果返回，不用再调用 read_image；只有结果里只有路径时才需要读。'
       + '本会话建议 reasoningEffort 开 low/medium：动作类任务开 high 会让每步先想很久，反而拖慢操作。',
     parameters: {
       force: { type: 'boolean', description: '画面没变也强制重新截图（默认复用未变的上一张）' },
       native: { type: 'boolean', description: '是否四等分拼成完整屏幕再压缩（不传按当前模式：continuous 关，fallback/default 开）' },
       nativeScale: { type: 'number', description: 'native 模式的压缩比：1.5=1280×720（默认）、2=960×540、3=640×360、1=1920×1080' },
-      ocr: { type: 'boolean', description: '同时返回整屏 OCR 文字作为图片的加强，默认 false；不读取控件' },
-      maxOcrLines: { type: 'number', description: 'ocr:true 时最多返回多少行 OCR 文字，默认 40，范围 1–100' },
+      ocr: { type: 'boolean', description: '只对 ocrRegion 那块截图做 OCR 文字加强，默认 false；不读取控件' },
+      ocrRegion: {
+        type: 'object',
+        additionalProperties: false,
+        description: 'ocr:true 时必填：要识别的截图区域。只收截图坐标（imgX/imgY/width/height），原生像素换算、裁剪和放大由插件处理',
+        properties: {
+          imgX: { type: 'number', required: true, description: '截图像素 x' },
+          imgY: { type: 'number', required: true, description: '截图像素 y' },
+          width: { type: 'number', required: true, description: '截图区域宽度' },
+          height: { type: 'number', required: true, description: '截图区域高度' },
+        },
+      },
+      maxOcrLines: { type: 'number', description: '区域 OCR 最多返回多少行文字，默认 40，范围 1–100' },
     },
     output: receiptOutput,
     timeoutMs: 90000,
@@ -177,23 +197,35 @@ export function createTools(ctx, config) {
       const backendNote = info.backend === 'gdi' && info.dxgiError ? `后端已回退 gdi（dxgi：${info.dxgiError}）` : ''
       let ocrText = ''
       if (args.ocr === true) {
-        // OCR 用原生分辨率，避免 1280 缩略图把小字认歪；返回给模型的仍是 shot 这张图。
-        const options = normalizeOcrOptions(args)
-        let ocrShot = null
         try {
-          ocrShot = grabScreenNative({ name: 'shot-ocr', scale: 1, forceImage: true })
-        } catch {
-          ocrShot = null
+          const options = normalizeOcrOptions(args)
+          if (!options.ocrRegion) {
+            throw new Error('ocr:true 需要同时提供 ocrRegion（用截图像素 imgX/imgY/width/height）')
+          }
+          validateOcrRegion(options.ocrRegion, shot.mapping)
+
+          // OCR 用原生分辨率；裁剪和放大都在插件里做，返回给模型的仍是 shot 这张图。
+          let ocrShot = null
+          try {
+            ocrShot = grabScreenNative({ name: 'shot-ocr', scale: 1, forceImage: true })
+          } catch {
+            ocrShot = null
+          }
+          const ocrImage = ocrShot ?? shot
+          const screenRegion = ocrRegionToScreenRect(options.ocrRegion, shot.mapping)
+          const crop = screenRectToOcrRect(screenRegion, ocrImage.mapping)
+          const scale = pickOcrCropScale(crop)
+          const ocr = await readScreenText(ocrImage.path, { crop, scale })
+          const elements = buildOcrElements({
+            ocrLines: ocr.ok ? ocr.lines : [],
+            mapping: cropOcrMapping(ocrImage.mapping, crop, scale),
+            maxOcrLines: options.maxOcrLines,
+            ocrTotal: ocr.total,
+          })
+          ocrText = `\n${formatOcrSection({ ocr, elements, region: options.ocrRegion, scale })}`
+        } catch (error) {
+          ocrText = `\nOCR: 未执行：${error?.message || error}`
         }
-        const ocrImage = ocrShot ?? shot
-        const ocr = await readScreenText(ocrImage.path)
-        const elements = buildOcrElements({
-          ocrLines: ocr.ok ? ocr.lines : [],
-          mapping: ocrImage.mapping,
-          maxOcrLines: options.maxOcrLines,
-          ocrTotal: ocr.total,
-        })
-        ocrText = `\n${formatOcrSection({ ocr, elements })}`
       }
       const textOut = [
         `截图: ${shot.path}`,
@@ -395,7 +427,7 @@ export function createTools(ctx, config) {
       + '选中、切换、点按钮用单击（count=1）。'
       + '播放/提交/打开这类触发动作只点一次，点完先看反馈再决定要不要补；重复点击会误触"播放后才出现"的按钮（上一集/暂停/悬停控件）。'
       + '给了 window（窗口标题片段）会先把该窗口切到前台再点，避免点到被别的窗口盖住的位置。'
-      + '点后自动回执（observe=false 可关）：连续模式（当前默认）附一张点后帧网格图片，备选模式（fallback/default）附一张单帧图片；图片直接随结果返回，不用再调 read_image。画面没变只回文字。',
+      + '点后自动回执（observe=false 可关）：备选模式（fallback/default，当前默认）附一张单帧图片，连续模式附一张点后帧网格图片；图片直接随结果返回，不用再调 read_image。画面没变只回文字。',
     parameters: {
       ...pointParams(),
       ref: { type: 'string', description: '最近一次 screen_controls 的控件编号，如 U1；按控件中心点击，和 x/y/imgX/imgY 只能选一种' },
@@ -689,7 +721,7 @@ export function createTools(ctx, config) {
 
   const modeTool = defineTool({
     name: 'screen_mode',
-    description: '查询或切换工作模式：continuous（DXGI 整屏连续采集，当前默认，点后给过程网格）或 default（备选四合一拼接，内部同 fallback；单帧最完整）。'
+    description: '查询或切换工作模式：continuous（DXGI 整屏连续采集，点后给过程网格）或 default（备选四合一拼接，内部同 fallback；当前默认，单帧最完整）。'
       + '切换立即生效，影响 screen_shot 的默认方式、screen_click 的点后观察方式与 screen_stream_start 的默认帧率。',
     parameters: {
       mode: { type: 'string', enum: ['default', 'continuous'], description: '要切到的模式；不填只查询' },
