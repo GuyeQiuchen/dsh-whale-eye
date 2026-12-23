@@ -7,6 +7,10 @@ import { windowHandleByTitle, focusWindow, screenMetrics, foregroundWindow } fro
 import { runSequence } from './seq.js'
 import { startStream, stopStream, streamStatus, latestFrames, latestFramesRaw } from './stream.js'
 import { composeGrid } from './grid.js'
+import { cropRgb, fitRgb } from './png.js'
+import { buildTileGrid, selectTiles, formatTileIndex, makeCropMapping, changedTilesBetween } from './tiles.js'
+import { startActiveObserver, createChangeMessage } from './active-observe.js'
+import { createPlaybookStore, renderPlaybookHint } from './playbooks.js'
 import { pickProcessFrames } from './process-frames.js'
 import { getMode, setMode, listModes } from './mode.js'
 import { readForegroundControls, runControlActions } from './uia.js'
@@ -55,9 +59,19 @@ function pointParams(description) {
   }
 }
 
-export function createTools(ctx, config) {
+export function createTools(ctx, config, hooks = {}) {
   /** 最近一次截图/动作用的映射；给截图坐标换算用。不落盘，只取映射。 */
   let last = null
+  const playbookStore = hooks.playbookStore ?? createPlaybookStore(config.playbookDir || undefined)
+  const notifyPlaybooksChanged = () => {
+    try { hooks.onPlaybookChange?.() } catch (error) {
+      ctx.logger?.warn?.(`[dsh-whale-eye] playbook skill 刷新失败: ${error?.message ?? error}`)
+    }
+  }
+  const playbookHint = () => {
+    if (config.playbookReminder === false) return ''
+    try { return renderPlaybookHint(playbookStore.list()) } catch { return '' }
+  }
 
   /** 每个会话最近一次 screen_controls 的控件编号，给 screen_click(ref) 用。不落盘，也不跨会话。 */
   const controlRefsBySession = new WeakMap()
@@ -110,11 +124,96 @@ export function createTools(ctx, config) {
     }
   }
 
+  /** 从原生帧裁一块或几块瓦片，存成图；返回映射和尺寸，不改 last。 */
+  function makeTileShot(frame, selection, maxDim = 1400, name = 'tile') {
+    const crop = screenRectToOcrRect({
+      x: selection.x, y: selection.y, width: selection.width, height: selection.height,
+    }, frame.mapping)
+    const cropped = cropRgb(frame, crop)
+    const fitted = fitRgb(cropped, maxDim)
+    const saved = saveFramePng(fitted.image, name)
+    const mapping = makeCropMapping(frame.mapping, crop, fitted.image.width, fitted.image.height)
+    return { crop, cropped, fitted, saved, mapping }
+  }
+
+  const activeObservers = new Map()
+
+  function stopActiveObservation(agent) {
+    if (!agent) return
+    const observer = activeObservers.get(agent)
+    if (observer) {
+      observer.stop()
+      activeObservers.delete(agent)
+    }
+  }
+
+  /**
+   * 动作回执返回后，继续看屏 10 秒。窗口内的变化由插件主动排进下一次 pre-step，
+   * 不更新 last（那张瓦片不是模型已经确认过的截图基准），避免旧 imgX 被误解释。
+   */
+  function startActiveObservation(exec, baseline, actionName, windowStartedAt = Date.now()) {
+    const agent = exec?.agent
+    const totalMs = Math.max(0, Math.min(60000, Number(config.activeObserveMs ?? 10000) || 0))
+    const elapsedMs = Math.max(0, Date.now() - (Number(windowStartedAt) || Date.now()))
+    const durationMs = Math.min(totalMs, totalMs - elapsedMs)
+    if (!agent || typeof agent.inject !== 'function' || !baseline || durationMs <= 0) return
+    stopActiveObservation(agent)
+    let pendingId = null
+
+    const observer = startActiveObserver({
+      baseline,
+      durationMs,
+      pollMs: Math.max(100, Number(config.activeObservePollMs ?? 500) || 500),
+      capture: () => tryGrabFrameRgb(),
+      onChange: async ({ previous, frame, elapsedMs }) => {
+        if (exec.signal?.aborted) return
+        const grid = buildTileGrid(frame.screenW, frame.screenH)
+        const change = changedTilesBetween(previous, frame, grid)
+        if (!change) return
+
+        let shot
+        let label
+        if (change.full) {
+          const saved = saveFramePng(frame, 'screen-change')
+          shot = { saved, fitted: { image: frame, scale: 1 }, mapping: frame.mapping }
+          label = `大范围变化（全屏 ${frame.width}x${frame.height}）`
+        } else {
+          const native = grabFrameRgb({ native: true, nativeScale: 1 })
+          const nativeGrid = buildTileGrid(native.screenW, native.screenH)
+          const selection = selectTiles(nativeGrid, change.ids)
+          shot = makeTileShot(native, selection, 1400, 'screen-change-tile')
+          label = `变化瓦片 ${selection.ids.join(', ')}（屏幕 x=${selection.x}, y=${selection.y}, width=${selection.width}, height=${selection.height}）`
+        }
+
+        const image = await attachPng(exec, shot.saved.path, 'screen-change')
+        const text = [
+          `[dsh-whale-eye 主动变化注入] 动作 ${actionName} 后约 ${(elapsedMs / 1000).toFixed(1)}s 检测到屏幕变化。`,
+          `${label}${shot.fitted?.scale > 1 ? `，图 ${shot.fitted.image.width}x${shot.fitted.image.height}（原生裁剪放大 ${shot.fitted.scale.toFixed(2)}x）` : ''}。`,
+          shot.saved?.path ? `文件: ${shot.saved.path}` : '',
+          '这是变化局部，不是新的全屏截图基准；继续操作请用 x/y 屏幕坐标，或先 screen_shot/screen_tile 再用 imgX/imgY。',
+          playbookHint(),
+        ].filter(Boolean).join('\n')
+        const message = createChangeMessage(text, image)
+
+        // 同一观察窗口里，如果上一条注入还没被模型领走，就替换成最新画面，避免堆一串旧图。
+        try {
+          if (pendingId) agent.inbox?.remove?.(pendingId)
+          agent.inject(message)
+          pendingId = message.id
+        } catch (error) {
+          ctx.logger?.warn?.(`[dsh-whale-eye] 主动变化注入失败: ${error?.message ?? error}`)
+        }
+      },
+    })
+    activeObservers.set(agent, observer)
+  }
+
   /** 动作后的回执：备选模式（fallback/default）给一张单帧，连续模式给一张帧网格；画面没变时不附图。 */
-  async function observeAction(exec, beforeFrame, actionName) {
+  async function observeAction(exec, beforeFrame, actionName, windowStartedAt = Date.now()) {
     if (getMode().observe === 'grid') {
       const ob = await observeContinuous(actionName)
       if (!ob) return { text: '\n动作后过程: 没取到帧', image: null }
+      if (ob.lastFrame) startActiveObservation(exec, ob.lastFrame, actionName, windowStartedAt)
       const changed = beforeFrame && ob.lastFrame ? framesChanged(beforeFrame, ob.lastFrame) : true
       if (!changed) return { text: '\n动作后过程: 画面没有变化', image: null }
       const image = await attachPng(exec, ob.path, actionName)
@@ -139,6 +238,7 @@ export function createTools(ctx, config) {
       }
     }
     if (!after) return { text: '\n动作后画面: 没取到帧', image: null }
+    startActiveObservation(exec, after, actionName, windowStartedAt)
     if (!changed) return { text: '\n动作后画面: 没有变化', image: null }
     const savedPng = saveFramePng(after, `after-${actionName}`)
     // 这张图已经成为模型刚看到的最新整屏图，后续的 imgX/imgY 以它为准。
@@ -163,12 +263,14 @@ export function createTools(ctx, config) {
       + '图上坐标乘 scale 就是屏幕坐标。读坐标按原图的绝对像素读；如果图片预览被压过，先按 原图宽/预览宽 换算回原图再乘 scale。'
       + '用坐标操作前必须看一眼这张图；放大看细节时先把放大图位置除回放大倍数。'
       + '传 ocr:true 时必须同时给 ocrRegion（当前截图的 imgX/imgY/width/height，只识别这一块）；插件自动换算到原生分辨率、裁剪并按需放大，返回这块区域的 OCR 文字（编号、中心点、矩形，屏幕坐标）。文字是图片的加强，不读取控件；控件读取用 screen_controls。'
+      + '结果默认带瓦片索引；720p 全图看不清局部时，用 screen_tile({ids:[...]}) 取原生分辨率放大块。'
       + '图片已经随结果返回，不用再调用 read_image；只有结果里只有路径时才需要读。'
       + '本会话建议 reasoningEffort 开 low/medium：动作类任务开 high 会让每步先想很久，反而拖慢操作。',
     parameters: {
       force: { type: 'boolean', description: '画面没变也强制重新截图（默认复用未变的上一张）' },
       native: { type: 'boolean', description: '是否四等分拼成完整屏幕再压缩（不传按当前模式：continuous 关，fallback/default 开）' },
       nativeScale: { type: 'number', description: 'native 模式的压缩比：1.5=1280×720（默认）、2=960×540、3=640×360、1=1920×1080' },
+      tiles: { type: 'boolean', description: '是否附带瓦片索引，默认 true；索引只说明怎么取，不额外附图' },
       ocr: { type: 'boolean', description: '只对 ocrRegion 那块截图做 OCR 文字加强，默认 false；不读取控件' },
       ocrRegion: {
         type: 'object',
@@ -227,6 +329,7 @@ export function createTools(ctx, config) {
           ocrText = `\nOCR: 未执行：${error?.message || error}`
         }
       }
+      const tileIndex = args.tiles === false ? '' : `\n${formatTileIndex(buildTileGrid(shot.screenW, shot.screenH))}`
       const textOut = [
         `截图: ${shot.path}`,
         `图像: ${shot.imageW}x${shot.imageH}  屏幕: ${shot.screenW}x${shot.screenH}`,
@@ -234,9 +337,77 @@ export function createTools(ctx, config) {
         `映射: ${d.formula.imageToScreen}`,
         shot.unchanged ? '（画面与上一张相同，复用文件）' : '',
         backendNote,
-      ].filter(Boolean).join('\n') + ocrText
+      ].filter(Boolean).join('\n') + ocrText + tileIndex + (playbookHint() ? `\n${playbookHint()}` : '')
       const image = await attachPng(exec, shot.path, 'screen-shot')
       return image ? { text: textOut, image } : { text: textOut }
+    },
+  })
+
+  const tileTool = defineTool({
+    name: 'screen_tile',
+    description: '按 screen_shot 结果里的瓦片索引，取原生分辨率的放大局部。'
+      + 'ids 给一块或相邻几块，例如 ["r2c2"] 或 ["r2c2","r2c3"]；插件从完整原生截图裁剪并放大，'
+      + '返回一张图、它在屏幕上的矩形和新的坐标映射。一次最多 6 块，建议只取当前需要看清的 1–4 块，不要整屏全取。'
+      + '返回后，后续 screen_click 的 imgX/imgY 以这张瓦片图为准；也可以用 x/y 屏幕坐标。'
+      + '当前模型路由不支持图片输入时只回文件路径。',
+    parameters: {
+      ids: {
+        type: 'array',
+        required: true,
+        description: '瓦片 ID 数组，如 ["r2c2"]；可合并相邻块',
+        items: { type: 'string' },
+      },
+      maxDim: { type: 'number', description: '放大后长边上限，默认 1400，范围 512–2048' },
+    },
+    output: receiptOutput,
+    timeoutMs: 90000,
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      let grid
+      let selection
+      try {
+        const metrics = screenMetrics()
+        grid = buildTileGrid(metrics.primary.width, metrics.primary.height)
+        selection = selectTiles(grid, args.ids)
+      } catch (error) {
+        return { text: `瓦片参数不对: ${error?.message || error}` }
+      }
+
+      let frame
+      try {
+        // 瓦片必须从原生分辨率取，不能从 720p 缩略图放大。
+        frame = grabFrameRgb({ native: true, nativeScale: 1 })
+      } catch (error) {
+        return { text: `取原生截图失败: ${error?.message || error}` }
+      }
+      if (frame.screenW !== grid.screenW || frame.screenH !== grid.screenH) {
+        return { text: `屏幕尺寸在截图时发生变化（${grid.screenW}x${grid.screenH} -> ${frame.screenW}x${frame.screenH}），请重新 screen_shot` }
+      }
+
+      try {
+        const crop = screenRectToOcrRect({
+          x: selection.x, y: selection.y, width: selection.width, height: selection.height,
+        }, frame.mapping)
+        const cropped = cropRgb(frame, crop)
+        const maxDim = Math.max(512, Math.min(2048, Math.round(Number(args.maxDim) || 1400)))
+        const fitted = fitRgb(cropped, maxDim)
+        const saved = saveFramePng(fitted.image, 'tile')
+        const mapping = makeCropMapping(frame.mapping, crop, fitted.image.width, fitted.image.height)
+        last = { mapping, screenW: frame.screenW, screenH: frame.screenH }
+        const d = describeMapping(mapping)
+        const textOut = [
+          `瓦片: ${selection.ids.join(', ')}（网格 ${grid.cols}x${grid.rows}，重叠 ${Math.round(grid.overlap * 100)}%）`,
+          `屏幕区域: x=${selection.x}, y=${selection.y}, width=${selection.width}, height=${selection.height}`,
+          `图像: ${fitted.image.width}x${fitted.image.height}（从原生 ${cropped.width}x${cropped.height} 放大 ${fitted.scale.toFixed(2)}x）`,
+          `映射: ${d.formula.imageToScreen}`,
+          '后续 screen_click 的 imgX/imgY 以这张瓦片图为准；需要更大范围/更清楚时再取相邻块。',
+          playbookHint(),
+        ].join('\n')
+        const image = await attachPng(exec, saved.path, 'screen-tile')
+        return image ? { text: textOut, image } : { text: textOut }
+      } catch (error) {
+        return { text: `取瓦片失败: ${error?.message || error}` }
+      }
     },
   })
 
@@ -387,6 +558,8 @@ export function createTools(ctx, config) {
         ctx.logger?.warn?.(`[dsh-whale-eye] 过程图保存失败: ${error?.message ?? error}`)
       }
       const textOut = `${formatControlActResult(result)}${process}`
+      const baseline = frames.length ? frames[frames.length - 1] : null
+      if (baseline) startActiveObservation(exec, baseline, 'control-act', startedAt)
       return image ? { text: textOut, image } : { text: textOut }
     },
   })
@@ -440,6 +613,7 @@ export function createTools(ctx, config) {
     timeoutMs: 60000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
+      const startedAt = Date.now()
       if (args.window) {
         const w = windowHandleByTitle(args.window)
         if (!w) return { text: `未找到窗口「${args.window}」，未点击` }
@@ -467,7 +641,7 @@ export function createTools(ctx, config) {
       const before = args.observe === false ? null : tryGrabFrameRgb()
       const p = clickAt(mapping, clickArgs, { button: args.button, count: args.count })
       if (args.observe === false) return { text: `已点击 (${p.x}, ${p.y})，来源=${p.source}${refNote}` }
-      const receipt = await observeAction(exec, before, 'click')
+      const receipt = await observeAction(exec, before, 'click', startedAt)
       return receiptResult(`已点击 (${p.x}, ${p.y})，来源=${p.source}${refNote}`, receipt)
     },
   })
@@ -483,11 +657,12 @@ export function createTools(ctx, config) {
     timeoutMs: 30000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
+      const startedAt = Date.now()
       const { mapping } = ensureMapping()
       const before = args.observe === false ? null : tryGrabFrameRgb()
       const p = moveTo(mapping, args)
       if (args.observe === false) return { text: `鼠标已移到 (${p.x}, ${p.y})` }
-      const receipt = await observeAction(exec, before, 'move')
+      const receipt = await observeAction(exec, before, 'move', startedAt)
       return receiptResult(`鼠标已移到 (${p.x}, ${p.y})`, receipt)
     },
   })
@@ -506,6 +681,7 @@ export function createTools(ctx, config) {
     timeoutMs: 60000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
+      const startedAt = Date.now()
       const { mapping } = ensureMapping()
       const from = { x: args.fromX, y: args.fromY, imgX: args.fromImgX, imgY: args.fromImgY }
       const to = { x: args.toX, y: args.toY, imgX: args.toImgX, imgY: args.toImgY }
@@ -513,7 +689,7 @@ export function createTools(ctx, config) {
       const r = dragFromTo(mapping, from, to, { button: args.button, durationMs: args.durationMs })
       const textOut = `已拖拽 (${r.from.x}, ${r.from.y}) -> (${r.to.x}, ${r.to.y})`
       if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'drag')
+      const receipt = await observeAction(exec, before, 'drag', startedAt)
       return receiptResult(textOut, receipt)
     },
   })
@@ -531,12 +707,13 @@ export function createTools(ctx, config) {
     timeoutMs: 30000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
+      const startedAt = Date.now()
       const { mapping } = ensureMapping()
       const before = args.observe === false ? null : tryGrabFrameRgb()
       const p = scrollAt(mapping, args, { deltaY: args.deltaY, deltaX: args.deltaX })
       const textOut = `已在 (${p.x}, ${p.y}) 滚动`
       if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'scroll')
+      const receipt = await observeAction(exec, before, 'scroll', startedAt)
       return receiptResult(textOut, receipt)
     },
   })
@@ -553,11 +730,12 @@ export function createTools(ctx, config) {
     timeoutMs: 120000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
+      const startedAt = Date.now()
       const before = args.observe === false ? null : tryGrabFrameRgb()
       const r = typeString(args.text, { perCharDelayMs: args.perCharDelayMs })
       const textOut = `已输入 ${r.length} 个字符`
       if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'type')
+      const receipt = await observeAction(exec, before, 'type', startedAt)
       return receiptResult(textOut, receipt)
     },
   })
@@ -574,11 +752,12 @@ export function createTools(ctx, config) {
     timeoutMs: 30000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
+      const startedAt = Date.now()
       const before = args.observe === false ? null : tryGrabFrameRgb()
       pressKeyName(args.key, { count: args.count })
       const textOut = `已按键 ${args.key}`
       if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'key')
+      const receipt = await observeAction(exec, before, 'key', startedAt)
       return receiptResult(textOut, receipt)
     },
   })
@@ -594,11 +773,12 @@ export function createTools(ctx, config) {
     timeoutMs: 30000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
+      const startedAt = Date.now()
       const before = args.observe === false ? null : tryGrabFrameRgb()
       hotkeyCombo(args.keys)
       const textOut = `已按组合键 ${args.keys.join('+')}`
       if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'hotkey')
+      const receipt = await observeAction(exec, before, 'hotkey', startedAt)
       return receiptResult(textOut, receipt)
     },
   })
@@ -618,6 +798,7 @@ export function createTools(ctx, config) {
     timeoutMs: 120000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
+      const startedAt = Date.now()
       if (!Array.isArray(args.steps) || args.steps.length === 0) throw new Error('steps 不能为空')
       if (args.steps.length > 24) throw new Error('最多 24 步')
       const { mapping } = ensureMapping()
@@ -627,7 +808,7 @@ export function createTools(ctx, config) {
         ? `序列完成：${result.done} 步`
         : `失败于第 ${result.failedAt + 1} 步：${result.error}（已完成 ${result.done} 步）`
       if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'sequence')
+      const receipt = await observeAction(exec, before, 'sequence', startedAt)
       return receiptResult(textOut, receipt)
     },
   })
@@ -745,10 +926,119 @@ export function createTools(ctx, config) {
     },
   })
 
+  const playbookSummary = (item) => `${item.name}（成功 ${item.successCount ?? 0} / 失败 ${item.failureCount ?? 0}）：${item.description} 适用：${item.when}`
+
+  const playbookListTool = defineTool({
+    name: 'whale_playbook_list',
+    description: '查看 dsh-whale-eye 已记住的程序性 playbook 摘要。重复桌面任务开始前先看一眼；有匹配的再用 whale_playbook_get 读完整步骤。',
+    parameters: {},
+    output: text,
+    timeoutMs: 10000,
+    isConcurrencySafe: () => true,
+    execute() {
+      try {
+        const items = playbookStore.list()
+        if (items.length === 0) return '还没有 playbook。先做任务，成功后用 whale_playbook_save 保存可复用的最短流程。'
+        return items.map(playbookSummary).join('\n') + '\n用 whale_playbook_get({name}) 读取完整步骤。'
+      } catch (error) {
+        return `读取 playbook 失败: ${error?.message ?? error}`
+      }
+    },
+  })
+
+  const playbookGetTool = defineTool({
+    name: 'whale_playbook_get',
+    description: '读取一条 playbook 的完整内容（when、steps、expect、notes 和使用统计）。复用前先读；不要只看摘要就执行。',
+    parameters: {
+      name: { type: 'string', required: true, description: 'playbook 名称，如 save-image' },
+    },
+    output: text,
+    timeoutMs: 10000,
+    isConcurrencySafe: () => true,
+    execute(args) {
+      try {
+        const item = playbookStore.get(args.name)
+        if (!item) return `没有 playbook ${args.name}。用 whale_playbook_list 看已保存的名称。`
+        return JSON.stringify(item, null, 2)
+      } catch (error) {
+        return `读取 playbook 失败: ${error?.message ?? error}`
+      }
+    },
+  })
+
+  const playbookSaveTool = defineTool({
+    name: 'whale_playbook_save',
+    description: '新增或更新一条 playbook：把一次成功的桌面流程压成最短步骤。必须写清 when（什么时候适用）、steps（动作，不写绝对坐标）、expect（怎么确认成功）；成功后插件会刷新 whale-eye-fast skill。',
+    parameters: {
+      name: { type: 'string', required: true, description: '小写字母/数字/短横线，如 save-image' },
+      description: { type: 'string', required: true, description: '一句话说明这条流程做什么（最多 160 字）' },
+      when: { type: 'string', required: true, description: '适用条件：窗口、标题、文本、文件状态等可核对的前置条件' },
+      steps: { type: 'array', required: true, description: '最短动作步骤，字符串数组；用语义目标，不要记绝对坐标' },
+      expect: { type: 'array', description: '成功验收条件，字符串数组' },
+      notes: { type: 'string', description: '失败过的地方、边界或回退方式' },
+      tags: { type: 'array', description: '标签，字符串数组' },
+    },
+    output: text,
+    timeoutMs: 10000,
+    isConcurrencySafe: () => false,
+    execute(args) {
+      try {
+        const item = playbookStore.save(args)
+        notifyPlaybooksChanged()
+        return `已保存 playbook ${item.name}（rev ${item.revision}）。whale-eye-fast skill 已刷新；需要最新内容时重新加载它或用 whale_playbook_get 读取。`
+      } catch (error) {
+        return `保存 playbook 失败: ${error?.message ?? error}`
+      }
+    },
+  })
+
+  const playbookNoteTool = defineTool({
+    name: 'whale_playbook_note',
+    description: '记录一次 playbook 实际使用的成功或失败，用来判断还能不能继续依赖它；失败后应退回探索。',
+    parameters: {
+      name: { type: 'string', required: true, description: 'playbook 名称' },
+      outcome: { type: 'string', required: true, enum: ['success', 'failure'], description: '这次结果' },
+    },
+    output: text,
+    timeoutMs: 10000,
+    isConcurrencySafe: () => false,
+    execute(args) {
+      try {
+        const item = playbookStore.note(args.name, args.outcome)
+        notifyPlaybooksChanged()
+        return `已记录 ${item.name}：成功 ${item.successCount} / 失败 ${item.failureCount}`
+      } catch (error) {
+        return `记录 playbook 使用结果失败: ${error?.message ?? error}`
+      }
+    },
+  })
+
+  const playbookDeleteTool = defineTool({
+    name: 'whale_playbook_delete',
+    description: '删除一条已过时或持续失败的 playbook。只删除确认无效的，不要因为一次失败就删。',
+    parameters: {
+      name: { type: 'string', required: true, description: 'playbook 名称' },
+    },
+    output: text,
+    timeoutMs: 10000,
+    isConcurrencySafe: () => false,
+    execute(args) {
+      try {
+        const removed = playbookStore.remove(args.name)
+        if (!removed) return `没有 playbook ${args.name}，未删除。`
+        notifyPlaybooksChanged()
+        return `已删除 playbook ${args.name}，whale-eye-fast skill 已刷新。`
+      } catch (error) {
+        return `删除 playbook 失败: ${error?.message ?? error}`
+      }
+    },
+  })
+
   return [
-    shotTool, controlsTool, actTool, clickTool, moveTool, dragTool, scrollTool,
+    shotTool, tileTool, controlsTool, actTool, clickTool, moveTool, dragTool, scrollTool,
     typeTool, keyTool, hotkeyTool, seqTool,
     streamStartTool, streamStopTool, streamFramesTool,
     modeTool,
+    playbookListTool, playbookGetTool, playbookSaveTool, playbookNoteTool, playbookDeleteTool,
   ]
 }

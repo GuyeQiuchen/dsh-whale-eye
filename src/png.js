@@ -92,3 +92,63 @@ export function downscale({ width, height, data, channels = 3 }, maxWidth, maxHe
   }
   return { width: outW, height: outH, data: out, channels }
 }
+
+/** 从 RGB/RGBA 图里裁一块；矩形必须完全落在图内。 */
+export function cropRgb(image, rect) {
+  const { width, height, data, channels = 3 } = image
+  const x = Math.round(rect?.x)
+  const y = Math.round(rect?.y)
+  const w = Math.round(rect?.width)
+  const h = Math.round(rect?.height)
+  if (![x, y, w, h].every(Number.isFinite) || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > width || y + h > height) {
+    throw new Error(`裁剪区域越界: (${x}, ${y}, ${w}, ${h})，图 ${width}x${height}`)
+  }
+  const out = Buffer.alloc(w * h * channels)
+  for (let row = 0; row < h; row++) {
+    const src = ((y + row) * width + x) * channels
+    data.copy(out, row * w * channels, src, src + w * channels)
+  }
+  return { width: w, height: h, data: out, channels }
+}
+
+/** 双线性放大（factor > 1）；factor <= 1 原样返回。 */
+export function scaleRgb(image, factor) {
+  const { width, height, data, channels = 3 } = image
+  const f = Number(factor)
+  if (!Number.isFinite(f) || f <= 1) return { width, height, data, channels }
+  const outW = Math.max(1, Math.round(width * f))
+  const outH = Math.max(1, Math.round(height * f))
+  const out = Buffer.alloc(outW * outH * channels)
+  for (let y = 0; y < outH; y++) {
+    const sy = Math.max(0, Math.min(height - 1, (y + 0.5) / f - 0.5))
+    const y0 = Math.floor(sy)
+    const y1 = Math.min(height - 1, y0 + 1)
+    const ty = sy - y0
+    for (let x = 0; x < outW; x++) {
+      const sx = Math.max(0, Math.min(width - 1, (x + 0.5) / f - 0.5))
+      const x0 = Math.floor(sx)
+      const x1 = Math.min(width - 1, x0 + 1)
+      const tx = sx - x0
+      const i00 = (y0 * width + x0) * channels
+      const i10 = (y0 * width + x1) * channels
+      const i01 = (y1 * width + x0) * channels
+      const i11 = (y1 * width + x1) * channels
+      const o = (y * outW + x) * channels
+      for (let c = 0; c < channels; c++) {
+        const top = data[i00 + c] * (1 - tx) + data[i10 + c] * tx
+        const bottom = data[i01 + c] * (1 - tx) + data[i11 + c] * tx
+        out[o + c] = Math.round(top * (1 - ty) + bottom * ty)
+      }
+    }
+  }
+  return { width: outW, height: outH, data: out, channels }
+}
+
+/** 长边不超过 maxDim 的放大（不超过 maxScale 倍）；已经够大就不放大。 */
+export function fitRgb(image, maxDim = 1400, maxScale = 4) {
+  const longest = Math.max(image.width, image.height)
+  if (!(longest > 0) || !(maxDim > longest)) return { image, scale: 1 }
+  const scale = Math.min(maxScale, maxDim / longest)
+  if (scale <= 1) return { image, scale: 1 }
+  return { image: scaleRgb(image, scale), scale }
+}
