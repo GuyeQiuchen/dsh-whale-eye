@@ -159,6 +159,11 @@ function captureScaledRgb(screenW, screenH) {
   const { imgW, imgH } = pickCaptureSize(screenW, screenH)
   if (backend === 'dxgi') {
     try {
+      // 主屏分辨率变了（切分辨率/缩放）就重建会话，避免把旧尺寸的帧按新尺寸缩放
+      if (dxgi && (dxgi.width !== screenW || dxgi.height !== screenH)) {
+        try { dxgi.dispose() } catch { /* ignore */ }
+        dxgi = null
+      }
       if (!dxgi) dxgi = createDxgiCapture({ timeoutMs: 100, maxWaitMs: 600 })
       return bgraToScaledRgb(dxgi.grab(), imgW, imgH)
     } catch (err) {
@@ -268,9 +273,10 @@ export function grab(options = {}) {
   const { screenW, screenH, width, height } = frame
 
   const dedupe = options.dedupe !== false
-  const hash = createHash('sha1').update(frame.data).digest('hex')
+  // 只有开启去重时才需要对整帧做 SHA-1；native/强制重截等路径直接跳过哈希。
+  const hash = dedupe ? createHash('sha1').update(frame.data).digest('hex') : null
   const key = `screen|${screenW}x${screenH}|${width}x${height}`
-  if (dedupe && !options.forceImage && lastFrame.key === key && lastFrame.hash === hash) {
+  if (dedupe && !options.forceImage && hash && lastFrame.key === key && lastFrame.hash === hash) {
     try {
       return {
         path: lastFrame.path,

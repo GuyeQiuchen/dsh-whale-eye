@@ -9,22 +9,35 @@
  */
 import { grabFrameRgb, saveFramePng } from './capture.js'
 import { makeThumb, diffThumbs } from './grid.js'
+import { clampInt, clampNumber } from './config.js'
 
 const DEFAULTS = { fps: 5, bufferSize: 12, threshold: 0.02, idleMs: 60000 }
+// 缓冲上限同时受帧数和内存约束（单帧按 1280×720×3 ≈ 2.7MB 估，总内存不超过 96MB）
+const MAX_BUFFER_BYTES = 96 * 1024 * 1024
+const FRAME_BYTES = 1280 * 720 * 3
+const MAX_BUFFER_BY_BYTES = Math.floor(MAX_BUFFER_BYTES / FRAME_BYTES)
+
+/** 把 startStream 的选项归一化成有限、在范围内的数值；空串 / NaN 回落默认值。 */
+export function normalizeStreamOptions(options = {}) {
+  const source = options && typeof options === 'object' ? options : {}
+  const fps = clampInt(source.fps, DEFAULTS.fps, 1, 60)
+  const bufferSize = Math.max(2, Math.min(120, MAX_BUFFER_BY_BYTES, clampInt(source.bufferSize, DEFAULTS.bufferSize, 2, 120)))
+  const threshold = clampNumber(source.threshold, DEFAULTS.threshold, 0, 1)
+  const idleMs = clampInt(source.idleMs, DEFAULTS.idleMs, 0, 24 * 60 * 60 * 1000)
+  return { fps, bufferSize, threshold, idleMs, period: Math.round(1000 / fps), native: Boolean(source.native) }
+}
+
+/** 取帧数量归一化：NaN 回落默认 9，越界钳到 [1, bufferSize]。 */
+export function normalizeFrameCount(value, bufferSize, fallback = 9) {
+  return clampInt(value, fallback, 1, Math.max(1, bufferSize))
+}
 
 let state = null
 let lastUse = 0
 
 export function startStream(options = {}) {
   if (state) { lastUse = Date.now(); return { ok: true, already: true, fps: state.fps, bufferSize: state.bufferSize } }
-  const fps = Math.max(1, Math.min(60, Math.round(options.fps ?? DEFAULTS.fps)))
-  // 缓冲上限同时受帧数和内存约束（单帧按 1280×720×3 ≈ 2.7MB 估，总内存不超过 96MB）
-  const maxByBytes = Math.floor((96 * 1024 * 1024) / (1280 * 720 * 3))
-  const bufferSize = Math.max(2, Math.min(120, maxByBytes, Math.round(options.bufferSize ?? DEFAULTS.bufferSize)))
-  const threshold = Math.max(0, Math.min(1, options.threshold ?? DEFAULTS.threshold))
-  const idleMs = Math.max(0, Math.round(options.idleMs ?? DEFAULTS.idleMs))
-  const period = Math.round(1000 / fps)
-  const native = Boolean(options.native)
+  const { fps, bufferSize, threshold, idleMs, period, native } = normalizeStreamOptions(options)
   const buffer = []
   let timer = null
   let lastError = null
@@ -90,9 +103,9 @@ export function streamStatus() {
  * @param {{n?:number, onlyChanged?:boolean}} options
  */
 function pickFrames(options = {}) {
-  const count = Math.max(1, Math.min(state.bufferSize, Math.round(options.n ?? 9)))
+  const count = normalizeFrameCount(options?.n, state.bufferSize, 9)
   let picked = state.buffer.slice(-count)
-  if (options.onlyChanged) {
+  if (options?.onlyChanged) {
     const changed = picked.filter((f) => f.changed === true)
     picked = changed.length ? changed : picked.slice(-1)
   }

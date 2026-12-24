@@ -3,6 +3,35 @@
 import { GetDC, ReleaseDC, GetSystemMetrics, SetCursorPos, GetCursorPos, GetForegroundWindow, SetForegroundWindow, ShowWindow, IsWindowVisible, IsIconic, IsZoomed, GetWindowRect, GetWindowTextW, GetWindowTextLengthW, GetClassNameW, GetWindowThreadProcessId, GetWindowLongW, BringWindowToTop, AttachThreadInput, SetFocus, GetCurrentThreadId, SetProcessDpiAwarenessContext, SendInput, MapVirtualKeyW, VkKeyScanW, GetKeyState, GetAsyncKeyState, keybd_event, CreateCompatibleDC, CreateCompatibleBitmap, SelectObject, BitBlt, GetDIBits, CreateDIBSection, DeleteObject, DeleteDC, EnumWindows, PrintWindow, PostMessageW, GetWindowLongPtrW, SetWindowPos, OpenProcess, QueryFullProcessImageNameW, CloseHandle, ShellExecuteW, ensureDpi, SM, MOUSEEVENTF, KEYEVENTF, VK, INPUT_SIZE } from './native.js'
 import koffi from 'koffi'
 import { screenMetrics } from './capture.js'
+import { pointerMovePlan, wheelScrollPlan } from '../motion.js'
+import { clampInt } from '../config.js'
+
+function waitMs(ms) {
+  const delay = Number(ms)
+  if (!Number.isFinite(delay) || delay <= 0) return
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay)
+}
+
+/** 单击/连点次数归一化：NaN / 空值回落 1，并限制最大连点数。 */
+export function normalizeClickCount(count) {
+  return clampInt(count, 1, 1, 20)
+}
+
+/** 单键重复参数归一化：避免 count=0 不按键却报成功，或 NaN 跳过循环。 */
+export function normalizePressOptions({ count = 1, holdMs = 0 } = {}) {
+  return {
+    count: clampInt(count, 1, 1, 100),
+    holdMs: clampInt(holdMs, 0, 0, 5000),
+  }
+}
+
+/** 拖动时长与步数归一化：避免 steps/时长 NaN 时只按下再松开、不产生移动。 */
+export function normalizeDragOptions({ durationMs = 400, steps = 20 } = {}) {
+  return {
+    durationMs: clampInt(durationMs, 400, 0, 60000),
+    steps: clampInt(steps, 20, 1, 200),
+  }
+}
 
 export function cursorPosition() {
   const point = Buffer.alloc(8)
@@ -17,6 +46,30 @@ export function moveCursor(x, y) {
     const code = (() => { try { return koffi.errno() } catch { return '?' } })()
     throw new Error(`SetCursorPos failed (errno ${code}) at ${x},${y}`)
   }
+}
+
+/**
+ * 类似人手的连续移动：带一点弧度、加速再减速。终点精确落在目标上；
+ * 每一步仍走 SetCursorPos，失败时退回 SendInput。
+ */
+export function moveCursorHuman(x, y, options = {}) {
+  ensureDpi()
+  const start = cursorPosition()
+  const plan = pointerMovePlan(start, { x, y }, options)
+  const bounds = screenMetrics()
+  plan.points.forEach((point, index) => {
+    if (index === plan.points.length - 1) return
+    point.x = Math.max(bounds.x, Math.min(bounds.x + bounds.width - 1, point.x))
+    point.y = Math.max(bounds.y, Math.min(bounds.y + bounds.height - 1, point.y))
+  })
+  for (const point of plan.points) {
+    waitMs(point.delayMs)
+    const method = tryMoveCursor(point.x, point.y)
+    if (method === null && point === plan.points[plan.points.length - 1]) {
+      throw new Error(`鼠标移动失败，无法到达 ${x},${y}`)
+    }
+  }
+  return plan
 }
 
 /** Move through SendInput instead of SetCursorPos; some fullscreen/anti-cheat contexts block one but not the other. */
@@ -75,9 +128,11 @@ const BUTTON_FLAGS = {
 
 export function click(x, y, { button = 'left', count = 1, modifiers = [] } = {}) {
   ensureDpi()
-  count = Math.max(1, Math.round(Number(count) || 1))
+  count = normalizeClickCount(count)
   const [down, up] = BUTTON_FLAGS[button] ?? BUTTON_FLAGS.left
-  tryMoveCursor(x, y)
+  moveCursorHuman(x, y)
+  // 停在目标上再按，别做成一到就点的瞬间闪烁。
+  waitMs(80)
   const held = pressModifiers(modifiers, true)
   try {
     const { nx, ny } = absoluteCoords(x, y)
@@ -91,14 +146,17 @@ export function click(x, y, { button = 'left', count = 1, modifiers = [] } = {})
   }
 }
 
-export function drag(from, to, { button = 'left', durationMs = 400, steps = 20 } = {}) {
+export function drag(from, to, options = {}) {
   ensureDpi()
+  const { button = 'left' } = options
+  const { durationMs, steps } = normalizeDragOptions(options)
   const [down, up] = BUTTON_FLAGS[button] ?? BUTTON_FLAGS.left
-  tryMoveCursor(from.x, from.y)
+  moveCursorHuman(from.x, from.y)
+  waitMs(70)
   const first = absoluteCoords(from.x, from.y)
   mouseEvent(down, first.nx, first.ny)
   try {
-    const sleep = Math.max(8, Math.round(durationMs / Math.max(1, steps)))
+    const sleep = Math.max(8, Math.round(durationMs / steps))
     for (let i = 1; i <= steps; i++) {
       const t = i / steps
       const px = Math.round(from.x + (to.x - from.x) * t)
@@ -119,23 +177,13 @@ export function drag(from, to, { button = 'left', durationMs = 400, steps = 20 }
 export function scroll(x, y, { deltaY = 0, deltaX = 0 } = {}) {
   ensureDpi()
   const hasPoint = x !== undefined && y !== undefined
-  if (hasPoint) tryMoveCursor(x, y)
-  const notches = Math.round(deltaY / 120)
-  if (notches !== 0) {
-    const step = notches > 0 ? 1 : -1
-    for (let i = 0; i < Math.abs(notches); i++) {
-      mouseEvent(MOUSEEVENTF.WHEEL, 0, 0, (step * 120) >>> 0)
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12)
-    }
+  if (hasPoint) moveCursorHuman(x, y)
+  const plan = wheelScrollPlan({ deltaY, deltaX })
+  for (const event of plan.events) {
+    waitMs(event.delayMs)
+    mouseEvent(event.axis === 'x' ? MOUSEEVENTF.HWHEEL : MOUSEEVENTF.WHEEL, 0, 0, event.delta >>> 0)
   }
-  const hnotches = Math.round(deltaX / 120)
-  if (hnotches !== 0) {
-    const step = hnotches > 0 ? 1 : -1
-    for (let i = 0; i < Math.abs(hnotches); i++) {
-      mouseEvent(MOUSEEVENTF.HWHEEL, 0, 0, (step * 120) >>> 0)
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12)
-    }
-  }
+  waitMs(plan.settleMs)
 }
 
 function keyEvent(vk, scan, flags, unicode = false) {
@@ -191,10 +239,11 @@ function pressModifiers(modifiers, down) {
   return held
 }
 
-export function pressKey(name, { count = 1, holdMs = 0 } = {}) {
+export function pressKey(name, options = {}) {
   ensureDpi()
   const vk = resolveKey(name)
   const scan = MapVirtualKeyW(vk, 0)
+  const { count, holdMs } = normalizePressOptions(options)
   for (let i = 0; i < count; i++) {
     keyEvent(vk, scan, 0)
     if (holdMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, holdMs)
@@ -215,8 +264,9 @@ export function hotkey(keys) {
 }
 
 /** Type arbitrary text (including CJK) via KEYEVENTF_UNICODE — no IME needed. */
-export function typeText(text, { perCharDelayMs = 0 } = {}) {
+export function typeText(text, settings = {}) {
   ensureDpi()
+  const perCharDelayMs = clampInt(settings?.perCharDelayMs, 0, 0, 1000)
   const value = String(text)
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i)

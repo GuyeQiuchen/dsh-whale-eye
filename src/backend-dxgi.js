@@ -185,9 +185,15 @@ export function createDxgiCapture(options = {}) {
       check(call(ctxOut[0], 47, Fn_CopyResource, staging, tex), 'CopyResource')
       const mapped = { pData: null, RowPitch: 0, DepthPitch: 0 }
       check(call(ctxOut[0], 14, Fn_Map, staging, 0, 1, 0, mapped), 'Map')
-      const pitch = mapped.RowPitch
-      const bytes = koffi.decode(mapped.pData, 'uint8_t', pitch * SH)
-      call(ctxOut[0], 15, Fn_Unmap, staging, 0)
+      let bytes
+      let pitch
+      try {
+        pitch = mapped.RowPitch
+        bytes = koffi.decode(mapped.pData, 'uint8_t', pitch * SH)
+      } finally {
+        // decode 抛错也要 Unmap，否则 staging 纹理保持映射状态
+        try { call(ctxOut[0], 15, Fn_Unmap, staging, 0) } catch { /* 释放阶段忽略 */ }
+      }
       lastGood = { width: SW, height: SH, pitch, bgra: bytes }
       return { ...lastGood, stale: false }
     } finally {

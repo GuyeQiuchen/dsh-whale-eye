@@ -153,8 +153,14 @@ export function focusWindow(hwndRaw) {
   return isForeground(hwndRaw)
 }
 
+/** 窗口标题查询归一化：空串/纯空白不能当成“匹配任意窗口”。 */
+export function normalizeWindowQuery(match) {
+  return String(match ?? '').trim().toLowerCase()
+}
+
 export function windowHandleByTitle(match) {
-  const wanted = String(match).toLowerCase()
+  const wanted = normalizeWindowQuery(match)
+  if (!wanted) return null
   const windows = listWindows()
   const exact = windows.find(w => w.title.toLowerCase() === wanted)
   if (exact) return exact

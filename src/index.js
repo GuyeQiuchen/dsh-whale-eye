@@ -14,35 +14,30 @@ import { stopStream } from './stream.js'
 import { setMode, getMode } from './mode.js'
 import { stopAllActiveObservers } from './active-observe.js'
 import { createPlaybookStore, renderFastSkill, FAST_SKILL_NAME, FAST_SKILL_DESCRIPTION } from './playbooks.js'
+import { normalizeConfig } from './config.js'
 
 export const name = 'dsh-whale-eye'
 
 export const inject = ['tools', 'attachments']
 
-const DEFAULTS = {
-  shotDir: '',
-  observeDelayMs: 1000,
-  activeObserveMs: 10000,
-  activeObservePollMs: 500,
-  playbookDir: '',
-  playbookReminder: true,
-  mode: 'default',
-}
-
 export const Config = hasHostRuntime
   ? z.object({
     shotDir: z.string().description('截图存哪里，默认系统临时目录下的 dsh-whale-eye/shots'),
-    observeDelayMs: z.number().default(1000).description('动作后等多久再取画面回执（毫秒），窗口渲染慢的程序可调大'),
-    activeObserveMs: z.number().default(10000).description('动作回执返回后继续观察多少毫秒；窗口内画面变化会主动注入，0 关闭'),
+    observeDelayMs: z.number().default(1000).description('显式 observe:true 取动作结果图前等多久（毫秒），也用于 expect 验收的稳定等待；默认动作回执不取图，不受此延迟影响'),
+    activeObserveMs: z.number().default(10000).description('动作后继续观察多少毫秒并持续注入变化瓦片/全屏图；默认 10000（开启）；设为 0 关闭'),
     activeObservePollMs: z.number().default(500).description('主动观察的取帧间隔（毫秒）'),
     playbookDir: z.string().description('playbook 存哪里，默认 $DSH_HOME/whale-eye/playbooks（没有 DSH_HOME 时用 ~/.dsh/whale-eye/playbooks）'),
-    playbookReminder: z.boolean().default(true).description('在 screen_shot、screen_tile 和变化注入的结果里附带简短 playbook 提醒；不再按用户回合注入'),
-    mode: z.string().default('default').description('工作模式：default 四合一拼接 / continuous DXGI 连续采集（点后给过程网格）；运行中可用 screen_mode 工具切换'),
+    playbookReminder: z.boolean().default(true).description('在 observe 和变化注入的结果里附带简短 playbook 提醒；不再按用户回合注入'),
+    asyncLookahead: z.boolean().default(true).description('动作带有 expect 时，边执行边后台预测低风险下一步；预测会多花一次模型调用'),
+    asyncLookaheadMaxSteps: z.number().default(4).description('一次工具调用最多连续执行多少步（含当前动作），防止预测链失控'),
+    asyncLookaheadTimeoutMs: z.number().default(10000).description('后台预测超过多久就放弃，继续只返回当前动作'),
+    asyncLookaheadNextSettleMs: z.number().default(300).description('每执行完一个预测动作后等多久再截图验收'),
+    mode: z.string().default('default').description('工作模式：default 四合一拼接 / continuous DXGI 连续采集（点后给过程网格）；运行中可用 whale 的 action:"stream", args:{op:"mode"} 切换'),
   })
   : undefined
 
 function resolveConfig(config) {
-  const merged = { ...DEFAULTS, ...(config ?? {}) }
+  const merged = normalizeConfig(config)
   merged.shotDir = initShotDir(merged.shotDir)
   return merged
 }

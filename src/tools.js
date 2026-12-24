@@ -2,6 +2,7 @@
 import { defineTool } from './runtime.js'
 import { grabScreen, grabScreenNative, grabFrameRgb, saveFramePng, pickCaptureSize, getCaptureBackendInfo } from './capture.js'
 import { describeMapping } from './mapping.js'
+import { imageToScreen } from './mapping.js'
 import { clickAt, moveTo, dragFromTo, scrollAt, typeString, pressKeyName, hotkeyCombo } from './input.js'
 import { windowHandleByTitle, focusWindow, screenMetrics, foregroundWindow } from './win32.js'
 import { runSequence } from './seq.js'
@@ -26,6 +27,13 @@ import {
   formatOcrSection,
 } from './look.js'
 import { framesChanged, receiptOutput, saveImageFromPng } from './receipt.js'
+import { runLookaheadPipeline } from './lookahead.js'
+import { checkExpectation, expectationNeeds, validateExpectation, regionChangeInfo } from './expect.js'
+import { assessPredictedAction } from './lookahead-safety.js'
+import { predictNextAction } from './predictor.js'
+import { createPreparation } from './prepare.js'
+import { createWhaleEngine } from './engine.js'
+import { normalizeConfig } from './config.js'
 import {
   CONTROL_ACTIONS,
   MAX_CONTROL_STEPS,
@@ -42,9 +50,72 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+/**
+ * 动作回执策略（纯函数，便于回归测试）：
+ * - 默认只回一句“已执行”，不抓图、不等待；
+ * - 只有显式 observe:true 才取结果图片；
+ * - activeObserveMs>0 且没有显式 observe:false 时，动作后继续观察并注入变化瓦片；
+ *   这时需要抓一张动作前画面作为观察基线。
+ */
+export function actionReceiptPlan(args, config = {}) {
+  const image = args?.observe === true
+  const activeObserveMs = Math.max(0, Math.min(60000, Number(config?.activeObserveMs ?? 0) || 0))
+  const activeObserve = args?.observe !== false && activeObserveMs > 0
+  return { image, activeObserve, captureBefore: image || activeObserve }
+}
+
+function compactActionArgs(args) {
+  try {
+    const text = JSON.stringify(args ?? {})
+    return text.length > 240 ? `${text.slice(0, 239)}…` : text
+  } catch { return '{}' }
+}
+
+/**
+ * 把异步预测链的执行结果拼成回执尾注（纯函数，便于回归测试）。
+ * 区分“当前动作 expect 未通过”“当前动作本身未成功”“预测步骤失败”三种情况，
+ * 避免第二步验收失败时误报成当前动作失败。
+ */
+export function appendLookaheadNotes(initialText, records, stoppedReason, { hasExpect = false } = {}) {
+  let text = initialText
+  const chain = records.slice(1)
+  if (chain.length > 0) {
+    const list = chain.map((item) => `${item.action.tool}${compactActionArgs(item.action.args)}`).join('；')
+    text += `\n[异步预测] 已继续执行 ${chain.length} 步：${list}`
+  }
+  const first = records[0]?.result
+  const last = records.at(-1)?.result
+  if (stoppedReason === 'verification-failed') {
+    if (records.length > 1) {
+      text += '\n[异步预测] 预测步骤的 expect 未通过，已停止。'
+    } else if (first?.ok === false && first?.toolResult !== undefined) {
+      text += '\n[异步预测] 当前动作未成功，未继续执行下一步。'
+    } else {
+      text += '\n[异步预测] 当前动作的 expect 未通过，未继续执行下一步。'
+    }
+  } else if (stoppedReason === 'execute-failed') {
+    const reason = typeof last?.error === 'string' && last.error ? `（${last.error}）` : ''
+    text += `\n[异步预测] 下一步执行失败${reason}，已停止。`
+  }
+  if (hasExpect && records.length > 0) {
+    const firstOk = first?.ok === true
+    const firstVerificationFailed = records.length === 1 && stoppedReason === 'verification-failed'
+    if (firstOk && !firstVerificationFailed) text += '\n[验收] expect 通过'
+  }
+  return text
+}
+
 function tryGrabFrameRgb() {
   try {
     return grabFrameRgb({ native: false })
+  } catch {
+    return null
+  }
+}
+
+function tryGrabNativeFrameRgb() {
+  try {
+    return grabFrameRgb({ native: true, nativeScale: 1 })
   } catch {
     return null
   }
@@ -59,7 +130,19 @@ function pointParams(description) {
   }
 }
 
+function targetParam(description) {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    description,
+    properties: {
+      text: { type: 'string', required: true, description: '可见文字或 UI Automation 控件名的一部分；按包含匹配，优先精确匹配' },
+    },
+  }
+}
+
 export function createTools(ctx, config, hooks = {}) {
+  config = normalizeConfig(config)
   /** 最近一次截图/动作用的映射；给截图坐标换算用。不落盘，只取映射。 */
   let last = null
   const playbookStore = hooks.playbookStore ?? createPlaybookStore(config.playbookDir || undefined)
@@ -72,6 +155,19 @@ export function createTools(ctx, config, hooks = {}) {
     if (config.playbookReminder === false) return ''
     try { return renderPlaybookHint(playbookStore.list()) } catch { return '' }
   }
+
+  const { prepareTarget } = createPreparation({
+    grabFrame: tryGrabFrameRgb,
+    grabNativeFrame: tryGrabNativeFrameRgb,
+    saveFramePng,
+    readForegroundControls,
+    readScreenText,
+    foregroundWindow,
+    scrollAt,
+    moveTo,
+    framesChanged,
+    sleep,
+  })
 
   /** 每个会话最近一次 screen_controls 的控件编号，给 screen_click(ref) 用。不落盘，也不跨会话。 */
   const controlRefsBySession = new WeakMap()
@@ -92,10 +188,10 @@ export function createTools(ctx, config, hooks = {}) {
   function resolveControlRef(exec, id) {
     const session = sessionObject(exec)
     const entry = session ? controlRefsBySession.get(session) : fallbackControlRefs
-    if (!entry) return { error: '还没有可用的控件表，请先调用 screen_controls' }
+    if (!entry) return { error: '还没有可用的控件表，请先调用 observe({controls:true})' }
     const key = String(id ?? '').trim().toUpperCase()
     const ref = entry.refs.get(key)
-    if (!ref) return { error: `找不到控件编号 ${key || '（空）'}；请用最近一次 screen_controls 的 U 编号` }
+    if (!ref) return { error: `找不到控件编号 ${key || '（空）'}；请用最近一次 observe({controls:true}) 的 U 编号` }
     return { ref, entry }
   }
 
@@ -112,6 +208,23 @@ export function createTools(ctx, config, hooks = {}) {
       return ensureMapping()
     }
     return last
+  }
+
+  function targetLabel(hit) {
+    if (!hit) return ''
+    const source = hit.source === 'ocr' ? 'OCR' : `控件 ${hit.type || 'Control'}`
+    return `「${hit.text}」（${source}）`
+  }
+
+  /** 准备动作改变了画面时更新 last；只有显式请求时才附图。 */
+  async function attachPreparationReceipt(exec, prep, name, { attach = true } = {}) {
+    const finalFrame = prep?.frame
+    const changed = Boolean(finalFrame && prep?.startFrame && framesChanged(prep.startFrame, finalFrame))
+    if (finalFrame) last = { mapping: finalFrame.mapping, screenW: finalFrame.screenW, screenH: finalFrame.screenH }
+    if (!changed || !attach) return null
+    const saved = saveFramePng(finalFrame, name)
+    const image = await attachPng(exec, saved.path, name)
+    return { saved, image, changed: true }
   }
 
   async function attachPng(exec, filePath, name) {
@@ -153,7 +266,7 @@ export function createTools(ctx, config, hooks = {}) {
    */
   function startActiveObservation(exec, baseline, actionName, windowStartedAt = Date.now()) {
     const agent = exec?.agent
-    const totalMs = Math.max(0, Math.min(60000, Number(config.activeObserveMs ?? 10000) || 0))
+    const totalMs = Math.max(0, Math.min(60000, Number(config.activeObserveMs ?? 0) || 0))
     const elapsedMs = Math.max(0, Date.now() - (Number(windowStartedAt) || Date.now()))
     const durationMs = Math.min(totalMs, totalMs - elapsedMs)
     if (!agent || typeof agent.inject !== 'function' || !baseline || durationMs <= 0) return
@@ -190,7 +303,7 @@ export function createTools(ctx, config, hooks = {}) {
           `[dsh-whale-eye 主动变化注入] 动作 ${actionName} 后约 ${(elapsedMs / 1000).toFixed(1)}s 检测到屏幕变化。`,
           `${label}${shot.fitted?.scale > 1 ? `，图 ${shot.fitted.image.width}x${shot.fitted.image.height}（原生裁剪放大 ${shot.fitted.scale.toFixed(2)}x）` : ''}。`,
           shot.saved?.path ? `文件: ${shot.saved.path}` : '',
-          '这是变化局部，不是新的全屏截图基准；继续操作请用 x/y 屏幕坐标，或先 screen_shot/screen_tile 再用 imgX/imgY。',
+          '这是变化局部，不是新的全屏截图基准；继续操作请用 x/y 屏幕坐标，或先 observe（可带 tileIds）再用 imgX/imgY。',
           playbookHint(),
         ].filter(Boolean).join('\n')
         const message = createChangeMessage(text, image)
@@ -208,19 +321,39 @@ export function createTools(ctx, config, hooks = {}) {
     activeObservers.set(agent, observer)
   }
 
-  /** 动作后的回执：备选模式（fallback/default）给一张单帧，连续模式给一张帧网格；画面没变时不附图。 */
+  /** 文本回执模式：用动作前画面作为变化观察基线，让动作后的第一次画面变化就能被瓦片注入捕获。 */
+  function startActionObservation(exec, baseline, actionName, windowStartedAt = Date.now()) {
+    if (!exec?.agent || typeof exec.agent.inject !== 'function') return
+    const base = baseline ?? tryGrabFrameRgb()
+    if (base) startActiveObservation(exec, base, actionName, windowStartedAt)
+  }
+
+  /** 动作后的回执：只有显式 observe:true 才取图；默认文本回执不等待、不截图。 */
+  async function finishAction(exec, args, beforeFrame, actionName, startedAt, actionText = '已执行') {
+    const plan = actionReceiptPlan(args, config)
+    if (plan.image) {
+      const receipt = await observeAction(exec, beforeFrame, actionName, startedAt)
+      return receiptResult(actionText, receipt)
+    }
+    if (plan.activeObserve) startActionObservation(exec, beforeFrame, actionName, startedAt)
+    return { text: actionText }
+  }
+
+  /**
+   * 动作后的显式图片回执（observe:true）：备选模式给单帧，连续模式给帧网格；
+   * 画面没变或没取到帧时只回文本。active observe 基线在图片模式下用当前画面。
+   */
   async function observeAction(exec, beforeFrame, actionName, windowStartedAt = Date.now()) {
     if (getMode().observe === 'grid') {
       const ob = await observeContinuous(actionName)
-      if (!ob) return { text: '\n动作后过程: 没取到帧', image: null }
+      if (!ob) return {}
       if (ob.lastFrame) startActiveObservation(exec, ob.lastFrame, actionName, windowStartedAt)
       const changed = beforeFrame && ob.lastFrame ? framesChanged(beforeFrame, ob.lastFrame) : true
-      if (!changed) return { text: '\n动作后过程: 画面没有变化', image: null }
+      if (!changed) return {}
       const image = await attachPng(exec, ob.path, actionName)
-      return {
-        text: `\n动作后过程: ${ob.path}（${ob.frames} 帧网格，${ob.changed}/${ob.frames} 帧有变化，阈值 ${(ob.threshold * 100).toFixed(0)}%）`,
-        image,
-      }
+      return image
+        ? { image }
+        : { path: `${ob.path}（${ob.frames} 帧网格，${ob.changed}/${ob.frames} 帧有变化，阈值 ${(ob.threshold * 100).toFixed(0)}%）` }
     }
 
     await sleep(Math.max(0, Number(config.observeDelayMs ?? 1000)))
@@ -237,23 +370,21 @@ export function createTools(ctx, config, hooks = {}) {
         after = retry
       }
     }
-    if (!after) return { text: '\n动作后画面: 没取到帧', image: null }
+    if (!after) return {}
     startActiveObservation(exec, after, actionName, windowStartedAt)
-    if (!changed) return { text: '\n动作后画面: 没有变化', image: null }
+    if (!changed) return {}
     const savedPng = saveFramePng(after, `after-${actionName}`)
     // 这张图已经成为模型刚看到的最新整屏图，后续的 imgX/imgY 以它为准。
     last = { mapping: after.mapping, screenW: after.screenW, screenH: after.screenH }
     const image = await attachPng(exec, savedPng.path, `after-${actionName}`)
-    return {
-      text: `\n动作后截图: ${savedPng.path}（${after.width}x${after.height}）`,
-      image,
-    }
+    return image ? { image } : { path: `${savedPng.path}（${after.width}x${after.height}）` }
   }
 
   function receiptResult(actionText, receipt) {
-    const out = { text: actionText + (receipt?.text ?? '') }
-    if (receipt?.image) out.image = receipt.image
-    return out
+    let text = actionText
+    if (receipt?.image) return { text, image: receipt.image }
+    if (receipt?.path) text += `\n截图: ${receipt.path}`
+    return { text }
   }
 
   const shotTool = defineTool({
@@ -264,6 +395,7 @@ export function createTools(ctx, config, hooks = {}) {
       + '用坐标操作前必须看一眼这张图；放大看细节时先把放大图位置除回放大倍数。'
       + '传 ocr:true 时必须同时给 ocrRegion（当前截图的 imgX/imgY/width/height，只识别这一块）；插件自动换算到原生分辨率、裁剪并按需放大，返回这块区域的 OCR 文字（编号、中心点、矩形，屏幕坐标）。文字是图片的加强，不读取控件；控件读取用 screen_controls。'
       + '结果默认带瓦片索引；720p 全图看不清局部时，用 screen_tile({ids:[...]}) 取原生分辨率放大块。'
+      + '目标不在当前视野里时，可以用 screen_prepare 或 screen_click({target, prepare:{reveal:true}}) 让插件滚动露出目标并平滑移动鼠标；点击仍由模型决定。'
       + '图片已经随结果返回，不用再调用 read_image；只有结果里只有路径时才需要读。'
       + '本会话建议 reasoningEffort 开 low/medium：动作类任务开 high 会让每步先想很久，反而拖慢操作。',
     parameters: {
@@ -400,7 +532,7 @@ export function createTools(ctx, config, hooks = {}) {
           `屏幕区域: x=${selection.x}, y=${selection.y}, width=${selection.width}, height=${selection.height}`,
           `图像: ${fitted.image.width}x${fitted.image.height}（从原生 ${cropped.width}x${cropped.height} 放大 ${fitted.scale.toFixed(2)}x）`,
           `映射: ${d.formula.imageToScreen}`,
-          '后续 screen_click 的 imgX/imgY 以这张瓦片图为准；需要更大范围/更清楚时再取相邻块。',
+          '后续 click 的 imgX/imgY 以这张瓦片图为准；需要更大范围/更清楚时再取相邻块。',
           playbookHint(),
         ].join('\n')
         const image = await attachPng(exec, saved.path, 'screen-tile')
@@ -433,8 +565,8 @@ export function createTools(ctx, config, hooks = {}) {
   const actTool = defineTool({
     name: 'screen_act',
     description: '按控件执行一批 UI Automation 动作（不改动前先读控件用 screen_controls；截图仍是主路径）。'
-      + '一次传一组步骤，按顺序执行，中间不打断；结束后返回一张「过程图」，把起始、各步变化和结束/停住的画面拼成网格，格序写在结果里，并直接把这张图作为图片附在结果里（当前模型路由不支持图片输入时只回路径）。'
-      + '失败时停在第几步，返回失败控件路径、当前聚焦控件和一张前台截图，你看到画面后用 screen_controls 重新定位，再继续剩余步骤。'
+      + '一次传一组步骤，按顺序执行，中间不打断；成功后默认只回一行结果文字。显式 observe:true 时返回一张「过程图」，把起始、各步变化和结束/停住的画面拼成网格并作为图片附在结果里（当前模型路由不支持图片输入时只回路径）。'
+      + '失败时停在失败那一步，返回失败控件路径、当前聚焦控件和当前画面路径；需要现场图片时传 observe:true，用 screen_controls 重新定位后再继续剩余步骤。'
       + `支持 ${CONTROL_ACTIONS.join(' / ')}；最多 ${MAX_CONTROL_STEPS} 步。setValue 写 value（只能写支持 ValuePattern 的输入框）；wait 用 ms。`
       + 'target 可组合 name（精确匹配，匹配前先看 screen_controls 的输出）、type（如 Button）、automationId、path（只保证在最近一次快照内有效），多个匹配时用 nth（从 0 开始）。'
       + '批次只使用一次初始快照，前台窗口变化、目标找不到或失败时才重读；初始快照默认最多 300 条、深度 20，可用 maxElements / maxDepth 调整（网页内容通常要深一些）。不保存控件 ID，也不保存进度。自绘界面、游戏或没暴露无障碍的窗口可能无法定位，这时退回 screen_shot/screen_click。',
@@ -467,6 +599,7 @@ export function createTools(ctx, config, hooks = {}) {
       stepDelayMs: { type: 'number', description: '动作之间等待毫秒，默认 120，范围 0–2000' },
       maxElements: { type: 'number', description: '读取控件树时最多保留多少条，默认 300，范围 1–300' },
       maxDepth: { type: 'number', description: '读取控件树的最大深度，默认 20，范围 0–20；网页内容通常要深一些' },
+      observe: { type: 'boolean', description: '是否附过程图/现场图，默认 false；传 true 才附图' },
     },
     output: receiptOutput,
     timeoutMs: 120000,
@@ -480,23 +613,28 @@ export function createTools(ctx, config, hooks = {}) {
       }
       const options = normalizeActionOptions(args)
       const startedAt = Date.now()
+      const plan = actionReceiptPlan(args, config)
+      const beforeFrame = plan.captureBefore ? tryGrabFrameRgb() : null
+      const wantProcess = plan.image
 
-      // 自己起一段连续采集；失败或成功后都用它挑过程帧。已经有人在跑的流不碰。
+      // 只有要过程图时才起连续采集；默认文本回执不额外起流、不拼图。
       const wasRunning = streamStatus().running
       let ownStream = null
-      if (!wasRunning) {
-        try {
-          ownStream = startStream({ fps: 8, bufferSize: 36, native: false, idleMs: 120000 })
-        } catch {
-          ownStream = null
-        }
-      }
       let startFrame = null
-      try {
-        const frame = grabFrameRgb({ native: false })
-        if (frame && Number.isFinite(frame.width)) startFrame = { ...frame, at: Date.now() }
-      } catch {
-        // 起始帧只是兜底；取不到就只用流里的帧
+      if (wantProcess) {
+        if (!wasRunning) {
+          try {
+            ownStream = startStream({ fps: 8, bufferSize: 36, native: false, idleMs: 120000 })
+          } catch {
+            ownStream = null
+          }
+        }
+        try {
+          const frame = grabFrameRgb({ native: false })
+          if (frame && Number.isFinite(frame.width)) startFrame = { ...frame, at: Date.now() }
+        } catch {
+          // 起始帧只是兜底；取不到就只用流里的帧
+        }
       }
 
       let result = null
@@ -514,14 +652,16 @@ export function createTools(ctx, config, hooks = {}) {
             failureShotPath = shot.path
             result.screenshot = shot.path
           } catch (error) {
-            result.screenshot = `（截图失败：${error?.message || error}；用 screen_shot 看当前画面）`
+            result.screenshot = `（截图失败：${error?.message || error}；用 observe 看当前画面）`
           }
         }
-        // 给流留一点时间收下最后一个状态
-        await new Promise((resolve) => setTimeout(resolve, 250))
-        const all = latestFramesRaw({ n: 36 })
-        frames = Array.isArray(all.frames) ? all.frames : []
-        if (startFrame) frames = [startFrame, ...frames]
+        if (wantProcess) {
+          // 给流留一点时间收下最后一个状态
+          await new Promise((resolve) => setTimeout(resolve, 250))
+          const all = latestFramesRaw({ n: 36 })
+          frames = Array.isArray(all.frames) ? all.frames : []
+          if (startFrame) frames = [startFrame, ...frames]
+        }
       } finally {
         if (ownStream && !ownStream.already) stopStream()
       }
@@ -530,36 +670,38 @@ export function createTools(ctx, config, hooks = {}) {
 
       let process = ''
       let processPath = null
-      const picked = pickProcessFrames(frames, {
-        actionStartedAt: startedAt,
-        stepTimings: result.stepTimings,
-        failedStep: result.failedStep,
-        failedAt: result.failedAt,
-        endedAt: Date.now(),
-      })
-      if (picked.length) {
-        const grid = composeGrid(picked, { cols: 3 })
-        const saved = saveFramePng(grid, 'screen-act')
-        processPath = saved.path
-        process = `\n过程图: ${saved.path}（格序：${picked.map((frame) => frame.label).join(' → ')}）`
-      } else {
-        process = '\n过程图: 没取到连续帧'
+      if (wantProcess) {
+        const picked = pickProcessFrames(frames, {
+          actionStartedAt: startedAt,
+          stepTimings: result.stepTimings,
+          failedStep: result.failedStep,
+          failedAt: result.failedAt,
+          endedAt: Date.now(),
+        })
+        if (picked.length) {
+          const grid = composeGrid(picked, { cols: 3 })
+          const saved = saveFramePng(grid, 'screen-act')
+          processPath = saved.path
+          process = `\n过程图: ${saved.path}（格序：${picked.map((frame) => frame.label).join(' → ')}）`
+        }
       }
 
       let image = null
-      try {
-        // 一批只附一张：优先过程图（它连失败停住的那一格也有），没过程图才附失败截图。
-        image = processPath
-          ? await attachPng(exec, processPath, 'screen-act')
-          : !result.ok && failureShotPath
-            ? await attachPng(exec, failureShotPath, 'control-act-fail')
-            : null
-      } catch (error) {
-        ctx.logger?.warn?.(`[dsh-whale-eye] 过程图保存失败: ${error?.message ?? error}`)
+      if (wantProcess) {
+        try {
+          // 一批只附一张：优先过程图（它连失败停住的那一格也有），没过程图才附失败截图。
+          image = processPath
+            ? await attachPng(exec, processPath, 'screen-act')
+            : !result.ok && failureShotPath
+              ? await attachPng(exec, failureShotPath, 'control-act-fail')
+              : null
+        } catch (error) {
+          ctx.logger?.warn?.(`[dsh-whale-eye] 过程图保存失败: ${error?.message ?? error}`)
+        }
       }
       const textOut = `${formatControlActResult(result)}${process}`
-      const baseline = frames.length ? frames[frames.length - 1] : null
-      if (baseline) startActiveObservation(exec, baseline, 'control-act', startedAt)
+      const baseline = plan.image && frames.length ? frames[frames.length - 1] : beforeFrame
+      if (plan.activeObserve) startActionObservation(exec, baseline, 'control-act', startedAt)
       return image ? { text: textOut, image } : { text: textOut }
     },
   })
@@ -596,31 +738,75 @@ export function createTools(ctx, config, hooks = {}) {
   const clickTool = defineTool({
     name: 'screen_click',
     description: '点击屏幕上的一个位置。可先 screen_controls 拿到控件编号，再用 ref（如 U1）点击它的中心；也可以直接给坐标，x/y（屏幕物理像素）或 imgX/imgY（最近一张截图的像素，插件自动换算），ref 与坐标只能选一种。'
+      + '也可以给 target（可见文字或控件名）让插件按文字定位；prepare.reveal 为 true 时目标不在视野内会先平滑滚动把它露出来，再平滑移动鼠标并点击。定位和平滑移动是准备动作，真正点击仍由这次调用决定。'
       + '打开文件/文件夹/程序用双击（count=2），双击要落在图标主体（中心）上，点边缘或文字间隙可能不响应；'
       + '选中、切换、点按钮用单击（count=1）。'
       + '播放/提交/打开这类触发动作只点一次，点完先看反馈再决定要不要补；重复点击会误触"播放后才出现"的按钮（上一集/暂停/悬停控件）。'
       + '给了 window（窗口标题片段）会先把该窗口切到前台再点，避免点到被别的窗口盖住的位置。'
-      + '点后自动回执（observe=false 可关）：备选模式（fallback/default，当前默认）附一张单帧图片，连续模式附一张点后帧网格图片；图片直接随结果返回，不用再调 read_image。画面没变只回文字。',
+      + '成功后默认只回一句“已执行”，不等待、不截图；做了动作但画面有变化时，插件会在后台继续观察并注入变化瓦片。只有显式 observe:true 才附一张结果图片（备选模式单帧，连续模式过程网格）；图片直接随结果返回，不用再调 read_image。',
     parameters: {
       ...pointParams(),
       ref: { type: 'string', description: '最近一次 screen_controls 的控件编号，如 U1；按控件中心点击，和 x/y/imgX/imgY 只能选一种' },
+      target: targetParam('按可见文字点击目标；和 ref、x/y、imgX/imgY 只能选一种'),
+      prepare: {
+        type: 'object',
+        additionalProperties: false,
+        description: '只配合 target 使用：点击前让插件先做准备。reveal=true 时目标不在画面里会边滚边找；不传则只在当前画面找',
+        properties: {
+          reveal: { type: 'boolean', description: '目标不在当前画面时是否自动滚动查找，默认 false' },
+          direction: { type: 'string', enum: ['down', 'up'], description: '滚动查找方向，默认 down' },
+          maxScrolls: { type: 'number', description: '最多滚动查找几次，默认 4，范围 0–10' },
+        },
+      },
       button: { type: 'string', enum: ['left', 'right', 'middle'], description: '鼠标键，默认 left' },
       count: { type: 'number', description: '点击次数，默认 1；打开文件/文件夹用 2' },
       window: { type: 'string', description: '点击前先把该窗口切到前台（标题片段）' },
-      observe: { type: 'boolean', description: '点后自动回执，默认 true（连续模式给帧网格，备选模式给单帧图片）' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图（备选模式给单帧，连续模式给帧网格）' },
     },
     output: receiptOutput,
     timeoutMs: 60000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
-      const startedAt = Date.now()
+      let startedAt = Date.now()
       if (args.window) {
         const w = windowHandleByTitle(args.window)
         if (!w) return { text: `未找到窗口「${args.window}」，未点击` }
         if (!focusWindow(w.handle ?? w)) return { text: `窗口「${args.window}」没能切到前台，未点击（避免点到别的窗口）` }
       }
+      const plan = actionReceiptPlan(args, config)
+      const before = plan.captureBefore ? tryGrabFrameRgb() : null
       let clickArgs = args
-      let refNote = ''
+      const hasTarget = args.target !== undefined
+      const hasClickPoint = ['x', 'y', 'imgX', 'imgY'].some((key) => args[key] !== undefined)
+      if (hasTarget && (args.ref !== undefined || hasClickPoint)) {
+        return { text: 'target 和 ref/x/y/imgX/imgY 只能选一种，未点击' }
+      }
+      if (!hasTarget && args.prepare !== undefined) {
+        return { text: 'prepare 只有给了 target 才能用，未点击' }
+      }
+      if (hasTarget) {
+        const prep = args.prepare && typeof args.prepare === 'object' ? args.prepare : {}
+        const prepared = await prepareTarget(args.target, {
+          reveal: prep.reveal === true,
+          direction: prep.direction === 'up' ? 'up' : 'down',
+          maxScrolls: prep.maxScrolls,
+          move: true,
+          hoverMs: 120,
+        })
+        // 先同步坐标基准：即使这次不附图，滚动后的画面也已经变了。
+        await attachPreparationReceipt(exec, prepared, 'prepare', { attach: false })
+        if (!prepared.found || prepared.error) {
+          const failureImage = args.observe === true && prepared.frame && prepared.startFrame && framesChanged(prepared.startFrame, prepared.frame)
+            ? await attachPreparationReceipt(exec, prepared, 'prepare', { attach: true })
+            : null
+          const text = `${prepared.error ?? '没有找到目标'}，未点击`
+          return failureImage?.image ? { text, image: failureImage.image } : { text }
+        }
+        const hit = prepared.hit
+        clickArgs = { x: hit.x, y: hit.y }
+      }
+      // 准备可能滚了屏、花了时间；点击后的回执窗口从现在开始算。
+      startedAt = Date.now()
       if (args.ref !== undefined) {
         if (['x', 'y', 'imgX', 'imgY'].some((key) => args[key] !== undefined)) {
           return { text: 'ref 和 x/y/imgX/imgY 只能选一种，未点击' }
@@ -630,156 +816,189 @@ export function createTools(ctx, config, hooks = {}) {
         const current = foregroundWindow()
         const currentTitle = current?.title ?? null
         if (resolved.entry.windowTitle && currentTitle !== null && resolved.entry.windowTitle !== currentTitle) {
-          return { text: `控件编号 ${resolved.ref.id} 来自窗口「${resolved.entry.windowTitle}」，当前前台是「${currentTitle}」，画面可能已变；请重新 screen_controls，未点击` }
+          return { text: `控件编号 ${resolved.ref.id} 来自窗口「${resolved.entry.windowTitle}」，当前前台是「${currentTitle}」，画面可能已变；请重新 observe({controls:true})，未点击` }
         }
         const { x, y } = resolved.ref
         clickArgs = { ...args, x, y, imgX: undefined, imgY: undefined }
-        const name = resolved.ref.name ? ` "${resolved.ref.name}"` : ''
-        refNote = `（${resolved.ref.id}：${resolved.ref.type}${name}，中心 (${x}, ${y})）`
       }
       const { mapping } = ensureMapping()
-      const before = args.observe === false ? null : tryGrabFrameRgb()
-      const p = clickAt(mapping, clickArgs, { button: args.button, count: args.count })
-      if (args.observe === false) return { text: `已点击 (${p.x}, ${p.y})，来源=${p.source}${refNote}` }
-      const receipt = await observeAction(exec, before, 'click', startedAt)
-      return receiptResult(`已点击 (${p.x}, ${p.y})，来源=${p.source}${refNote}`, receipt)
+      clickAt(mapping, clickArgs, { button: args.button, count: args.count })
+      return finishAction(exec, args, before, 'click', startedAt, '已执行')
+    },
+  })
+
+  const prepareTool = defineTool({
+    name: 'screen_prepare',
+    description: '低风险准备：按可见文字找到目标；目标不在当前画面时，可以平滑滚动把它露出来，再把鼠标沿平滑轨迹移过去。'
+      + '只滚动和移鼠标，不点击、不输入。适合模型已经决定要操作某个目标、但目标还没露出来时；找到后返回结果，点击仍由模型另一次调用决定。'
+      + '先查 UI Automation 控件，找不到再用 OCR；返回内容会说明目标来自控件还是 OCR。',
+    parameters: {
+      target: targetParam('要找到并摆好的目标，按可见文字或控件名匹配'),
+      direction: { type: 'string', enum: ['down', 'up'], description: '目标不在当前画面时往哪个方向滚，默认 down' },
+      maxScrolls: { type: 'number', description: '最多滚动查找几次，默认 4，范围 0–10' },
+      move: { type: 'boolean', description: '找到后是否把鼠标移过去，默认 true' },
+      hoverMs: { type: 'number', description: '鼠标移到目标后停留多久，默认 120 毫秒' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
+    },
+    output: receiptOutput,
+    timeoutMs: 90000,
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const startedAt = Date.now()
+      const plan = actionReceiptPlan(args, config)
+      const prepared = await prepareTarget(args.target, {
+        reveal: true,
+        direction: args.direction === 'up' ? 'up' : 'down',
+        maxScrolls: args.maxScrolls,
+        move: args.move,
+        hoverMs: args.hoverMs,
+      })
+      const receipt = await attachPreparationReceipt(exec, prepared, 'prepare', { attach: plan.image })
+
+      if (!prepared.found || prepared.error) {
+        let text = `${prepared.error ?? '没有找到目标'}；未点击。`
+        if (prepared.scrolls > 0) text += ` 已滚动查找 ${prepared.scrolls} 次。`
+        if (plan.activeObserve) {
+          startActionObservation(exec, plan.image && receipt?.image ? prepared.frame : prepared.startFrame, 'prepare', startedAt)
+        }
+        return receipt?.image ? { text, image: receipt.image } : { text }
+      }
+
+      let text = `已找到目标${targetLabel(prepared.hit)}`
+      if (prepared.scrolls > 0) text += `（滚动 ${prepared.scrolls} 次后露出）`
+      if (prepared.moved) text += `，鼠标已移到 (${prepared.hit.x}, ${prepared.hit.y})`
+      else text += '，鼠标未移动'
+      text += '；未点击。'
+      if (plan.activeObserve) {
+        startActionObservation(exec, plan.image && receipt?.image ? prepared.frame : prepared.startFrame, 'prepare', startedAt)
+      }
+      return receipt?.image ? { text, image: receipt.image } : { text }
     },
   })
 
   const moveTool = defineTool({
     name: 'screen_move',
-    description: '移动鼠标到指定位置（不点击），动作后默认附一张画面回执（observe=false 可关）。坐标二选一：x/y 或 imgX/imgY。',
+    description: '沿平滑、略带弧度的轨迹移动鼠标到指定位置（不点击），到位后稍停再继续；成功后只回“已执行”，默认不附图，显式 observe:true 才附一张结果图。坐标二选一：x/y 或 imgX/imgY。',
     parameters: {
       ...pointParams(),
-      observe: { type: 'boolean', description: '动作后附画面回执，默认 true' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
     },
     output: receiptOutput,
     timeoutMs: 30000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       const startedAt = Date.now()
+      const plan = actionReceiptPlan(args, config)
       const { mapping } = ensureMapping()
-      const before = args.observe === false ? null : tryGrabFrameRgb()
-      const p = moveTo(mapping, args)
-      if (args.observe === false) return { text: `鼠标已移到 (${p.x}, ${p.y})` }
-      const receipt = await observeAction(exec, before, 'move', startedAt)
-      return receiptResult(`鼠标已移到 (${p.x}, ${p.y})`, receipt)
+      const before = plan.captureBefore ? tryGrabFrameRgb() : null
+      moveTo(mapping, args)
+      return finishAction(exec, args, before, 'move', startedAt)
     },
   })
 
   const dragTool = defineTool({
     name: 'screen_drag',
-    description: '从 from 拖到 to（from/to 各给 x/y 或 imgX/imgY），动作后默认附一张画面回执（observe=false 可关）。',
+    description: '从 from 拖到 to（from/to 各给 x/y 或 imgX/imgY），成功后只回“已执行”；默认不附图，显式 observe:true 才附一张结果图。',
     parameters: {
       fromX: { type: 'number' }, fromY: { type: 'number' }, fromImgX: { type: 'number' }, fromImgY: { type: 'number' },
       toX: { type: 'number' }, toY: { type: 'number' }, toImgX: { type: 'number' }, toImgY: { type: 'number' },
       button: { type: 'string', enum: ['left', 'right', 'middle'], description: '默认 left' },
       durationMs: { type: 'number', description: '拖动时长毫秒，默认 400' },
-      observe: { type: 'boolean', description: '动作后附画面回执，默认 true' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
     },
     output: receiptOutput,
     timeoutMs: 60000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       const startedAt = Date.now()
+      const plan = actionReceiptPlan(args, config)
       const { mapping } = ensureMapping()
       const from = { x: args.fromX, y: args.fromY, imgX: args.fromImgX, imgY: args.fromImgY }
       const to = { x: args.toX, y: args.toY, imgX: args.toImgX, imgY: args.toImgY }
-      const before = args.observe === false ? null : tryGrabFrameRgb()
-      const r = dragFromTo(mapping, from, to, { button: args.button, durationMs: args.durationMs })
-      const textOut = `已拖拽 (${r.from.x}, ${r.from.y}) -> (${r.to.x}, ${r.to.y})`
-      if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'drag', startedAt)
-      return receiptResult(textOut, receipt)
+      const before = plan.captureBefore ? tryGrabFrameRgb() : null
+      dragFromTo(mapping, from, to, { button: args.button, durationMs: args.durationMs })
+      return finishAction(exec, args, before, 'drag', startedAt)
     },
   })
 
   const scrollTool = defineTool({
     name: 'screen_scroll',
-    description: '在指定位置滚动滚轮（x/y 或 imgX/imgY；deltaY 正数向下），动作后默认附一张画面回执（observe=false 可关）。',
+    description: '在指定位置平滑滚动滚轮（x/y 或 imgX/imgY；deltaY 正数向下，120 一格）；先把鼠标平滑移到位置，再分次加减速滚动。成功后只回“已执行”；默认不附图，显式 observe:true 才附一张结果图。',
     parameters: {
       ...pointParams(),
       deltaY: { type: 'number', description: '纵向滚动量，正数向下，120 为一格' },
       deltaX: { type: 'number', description: '横向滚动量' },
-      observe: { type: 'boolean', description: '动作后附画面回执，默认 true' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
     },
     output: receiptOutput,
     timeoutMs: 30000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       const startedAt = Date.now()
+      const plan = actionReceiptPlan(args, config)
       const { mapping } = ensureMapping()
-      const before = args.observe === false ? null : tryGrabFrameRgb()
-      const p = scrollAt(mapping, args, { deltaY: args.deltaY, deltaX: args.deltaX })
-      const textOut = `已在 (${p.x}, ${p.y}) 滚动`
-      if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'scroll', startedAt)
-      return receiptResult(textOut, receipt)
+      const before = plan.captureBefore ? tryGrabFrameRgb() : null
+      scrollAt(mapping, args, { deltaY: args.deltaY, deltaX: args.deltaX })
+      return finishAction(exec, args, before, 'scroll', startedAt)
     },
   })
 
   const typeTool = defineTool({
     name: 'screen_type',
-    description: '输入文本（Unicode 注入，中文直接进，不依赖输入法）。先点目标输入框让它聚焦，再调这个；打字发给的是当前前台窗口。动作后默认附一张画面回执（observe=false 可关）。',
+    description: '输入文本（Unicode 注入，中文直接进，不依赖输入法）。先点目标输入框让它聚焦，再调这个；打字发给的是当前前台窗口。成功后只回“已执行”；默认不附图，显式 observe:true 才附一张结果图。',
     parameters: {
       text: { type: 'string', required: true, description: '要输入的文本' },
       perCharDelayMs: { type: 'number', description: '逐字间隔毫秒，默认 0' },
-      observe: { type: 'boolean', description: '动作后附画面回执，默认 true' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
     },
     output: receiptOutput,
     timeoutMs: 120000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       const startedAt = Date.now()
-      const before = args.observe === false ? null : tryGrabFrameRgb()
-      const r = typeString(args.text, { perCharDelayMs: args.perCharDelayMs })
-      const textOut = `已输入 ${r.length} 个字符`
-      if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'type', startedAt)
-      return receiptResult(textOut, receipt)
+      const plan = actionReceiptPlan(args, config)
+      const before = plan.captureBefore ? tryGrabFrameRgb() : null
+      typeString(args.text, { perCharDelayMs: args.perCharDelayMs })
+      return finishAction(exec, args, before, 'type', startedAt)
     },
   })
 
   const keyTool = defineTool({
     name: 'screen_key',
-    description: '按一个键（如 enter/tab/esc/f5/ctrl）。按键发给当前前台窗口，先确认目标窗口在前台。动作后默认附一张画面回执（observe=false 可关）。',
+    description: '按一个键（如 enter/tab/esc/f5/ctrl）。按键发给当前前台窗口，先确认目标窗口在前台。成功后只回“已执行”；默认不附图，显式 observe:true 才附一张结果图。',
     parameters: {
       key: { type: 'string', required: true, description: '键名' },
       count: { type: 'number', description: '按几次，默认 1' },
-      observe: { type: 'boolean', description: '动作后附画面回执，默认 true' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
     },
     output: receiptOutput,
     timeoutMs: 30000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       const startedAt = Date.now()
-      const before = args.observe === false ? null : tryGrabFrameRgb()
+      const plan = actionReceiptPlan(args, config)
+      const before = plan.captureBefore ? tryGrabFrameRgb() : null
       pressKeyName(args.key, { count: args.count })
-      const textOut = `已按键 ${args.key}`
-      if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'key', startedAt)
-      return receiptResult(textOut, receipt)
+      return finishAction(exec, args, before, 'key', startedAt)
     },
   })
 
   const hotkeyTool = defineTool({
     name: 'screen_hotkey',
-    description: '按组合键，如 ["ctrl","s"]。组合键发给当前前台窗口，先确认目标窗口在前台。动作后默认附一张画面回执（observe=false 可关）。',
+    description: '按组合键，如 ["ctrl","s"]。组合键发给当前前台窗口，先确认目标窗口在前台。成功后只回“已执行”；默认不附图，显式 observe:true 才附一张结果图。',
     parameters: {
       keys: { type: 'array', items: { type: 'string' }, required: true, description: '键名数组，按顺序按下' },
-      observe: { type: 'boolean', description: '动作后附画面回执，默认 true' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
     },
     output: receiptOutput,
     timeoutMs: 30000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       const startedAt = Date.now()
-      const before = args.observe === false ? null : tryGrabFrameRgb()
+      const plan = actionReceiptPlan(args, config)
+      const before = plan.captureBefore ? tryGrabFrameRgb() : null
       hotkeyCombo(args.keys)
-      const textOut = `已按组合键 ${args.keys.join('+')}`
-      if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'hotkey', startedAt)
-      return receiptResult(textOut, receipt)
+      return finishAction(exec, args, before, 'hotkey', startedAt)
     },
   })
 
@@ -787,12 +1006,12 @@ export function createTools(ctx, config, hooks = {}) {
     name: 'screen_sequence',
     description: '一次调用按顺序执行多步（最多 24 步），步间不截图。步骤动作：click/drag/scroll/move/type/press/hotkey/wait。'
       + '步内 click 要双击就写 count:2；steps 里的 type 需要先有聚焦的输入框（前面加一步 click 输入框）。'
-      + '跑完默认自动附一张画面回执（observe=false 可关），不用再自己 screen_shot 验证；中间要有停顿就在 step 里写 wait。'
-      + '任一步失败即停，报出第几步失败；失败时也会附回执，方便看到停在哪里。',
+      + '跑完默认只回结果文字，不截图、不等画面；画面有变化时由后台观察注入变化瓦片。只有显式 observe:true 才附结果图片。'
+      + '任一步失败即停，报出第几步失败和原因。',
     parameters: {
       steps: { type: 'array', required: true, description: '步骤数组，详见 schema' },
       stepDelayMs: { type: 'number', description: '步间等待毫秒，默认 30' },
-      observe: { type: 'boolean', description: '跑完附画面回执，默认 true' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
     },
     output: receiptOutput,
     timeoutMs: 120000,
@@ -801,15 +1020,18 @@ export function createTools(ctx, config, hooks = {}) {
       const startedAt = Date.now()
       if (!Array.isArray(args.steps) || args.steps.length === 0) throw new Error('steps 不能为空')
       if (args.steps.length > 24) throw new Error('最多 24 步')
+      const plan = actionReceiptPlan(args, config)
       const { mapping } = ensureMapping()
-      const before = args.observe === false ? null : tryGrabFrameRgb()
+      const before = plan.captureBefore ? tryGrabFrameRgb() : null
       const result = await runSequence(mapping, args.steps, { stepDelayMs: args.stepDelayMs })
       const textOut = result.ok
-        ? `序列完成：${result.done} 步`
+        ? '已执行'
         : `失败于第 ${result.failedAt + 1} 步：${result.error}（已完成 ${result.done} 步）`
-      if (args.observe === false) return { text: textOut }
-      const receipt = await observeAction(exec, before, 'sequence', startedAt)
-      return receiptResult(textOut, receipt)
+      if (!result.ok) {
+        if (plan.activeObserve) startActionObservation(exec, before, 'sequence', startedAt)
+        return { text: textOut }
+      }
+      return finishAction(exec, args, before, 'sequence', startedAt, textOut)
     },
   })
 
@@ -926,11 +1148,11 @@ export function createTools(ctx, config, hooks = {}) {
     },
   })
 
-  const playbookSummary = (item) => `${item.name}（成功 ${item.successCount ?? 0} / 失败 ${item.failureCount ?? 0}）：${item.description} 适用：${item.when}`
+  const playbookSummary = (item) => `${item.name}（成功 ${item.successCount ?? 0} / 失败 ${item.failureCount ?? 0}${item.prep?.length ? ` / prep ${item.prep.length}` : ''}）：${item.description} 适用：${item.when}`
 
   const playbookListTool = defineTool({
     name: 'whale_playbook_list',
-    description: '查看 dsh-whale-eye 已记住的程序性 playbook 摘要。重复桌面任务开始前先看一眼；有匹配的再用 whale_playbook_get 读完整步骤。',
+    description: '查看 dsh-whale-eye 已记住的程序性 playbook 摘要。重复桌面任务开始前先看一眼；有匹配的再用 action whale_playbook_get 读完整步骤。',
     parameters: {},
     output: text,
     timeoutMs: 10000,
@@ -938,8 +1160,8 @@ export function createTools(ctx, config, hooks = {}) {
     execute() {
       try {
         const items = playbookStore.list()
-        if (items.length === 0) return '还没有 playbook。先做任务，成功后用 whale_playbook_save 保存可复用的最短流程。'
-        return items.map(playbookSummary).join('\n') + '\n用 whale_playbook_get({name}) 读取完整步骤。'
+        if (items.length === 0) return '还没有 playbook。先做任务，成功后用 whale({action:"whale_playbook_save", args:{...}}) 保存可复用的最短流程。'
+        return items.map(playbookSummary).join('\n') + '\n用 whale({action:"whale_playbook_get", args:{name:"名称"}}) 读取完整步骤。'
       } catch (error) {
         return `读取 playbook 失败: ${error?.message ?? error}`
       }
@@ -948,7 +1170,7 @@ export function createTools(ctx, config, hooks = {}) {
 
   const playbookGetTool = defineTool({
     name: 'whale_playbook_get',
-    description: '读取一条 playbook 的完整内容（when、steps、expect、notes 和使用统计）。复用前先读；不要只看摘要就执行。',
+    description: '读取一条 playbook 的完整内容（when、steps、prep、expect、notes 和使用统计）。复用前先读；不要只看摘要就执行。有 prep 时，确认 when 匹配后用 action whale_playbook_apply 执行低风险准备。',
     parameters: {
       name: { type: 'string', required: true, description: 'playbook 名称，如 save-image' },
     },
@@ -958,7 +1180,7 @@ export function createTools(ctx, config, hooks = {}) {
     execute(args) {
       try {
         const item = playbookStore.get(args.name)
-        if (!item) return `没有 playbook ${args.name}。用 whale_playbook_list 看已保存的名称。`
+        if (!item) return `没有 playbook ${args.name}。用 whale({action:"whale_playbook_list"}) 看已保存的名称。`
         return JSON.stringify(item, null, 2)
       } catch (error) {
         return `读取 playbook 失败: ${error?.message ?? error}`
@@ -968,13 +1190,18 @@ export function createTools(ctx, config, hooks = {}) {
 
   const playbookSaveTool = defineTool({
     name: 'whale_playbook_save',
-    description: '新增或更新一条 playbook：把一次成功的桌面流程压成最短步骤。必须写清 when（什么时候适用）、steps（动作，不写绝对坐标）、expect（怎么确认成功）；成功后插件会刷新 whale-eye-fast skill。',
+    description: '新增或更新一条 playbook：把一次成功的桌面流程压成最短步骤。必须写清 when（什么时候适用）、steps（动作，不写绝对坐标）、expect（怎么确认成功）；可额外写 prep（只允许 reveal/scroll/move 的低风险准备动作，只滚动和移鼠标）。成功后插件会刷新 whale-eye-fast skill。',
     parameters: {
       name: { type: 'string', required: true, description: '小写字母/数字/短横线，如 save-image' },
       description: { type: 'string', required: true, description: '一句话说明这条流程做什么（最多 160 字）' },
       when: { type: 'string', required: true, description: '适用条件：窗口、标题、文本、文件状态等可核对的前置条件' },
       steps: { type: 'array', required: true, description: '最短动作步骤，字符串数组；用语义目标，不要记绝对坐标' },
       expect: { type: 'array', description: '成功验收条件，字符串数组' },
+      prep: {
+        type: 'array',
+        description: '可选的低风险准备动作对象数组，只允许 reveal/scroll/move，供 whale_playbook_apply 在模型点击前自动执行；不写点击、输入或按键。例：{action:"scroll",direction:"down",notches:3}、{action:"reveal",target:{text:"继续"},direction:"down",maxScrolls:4}、{action:"move",target:{text:"保存"}}',
+        items: { type: 'object', additionalProperties: true },
+      },
       notes: { type: 'string', description: '失败过的地方、边界或回退方式' },
       tags: { type: 'array', description: '标签，字符串数组' },
     },
@@ -985,7 +1212,7 @@ export function createTools(ctx, config, hooks = {}) {
       try {
         const item = playbookStore.save(args)
         notifyPlaybooksChanged()
-        return `已保存 playbook ${item.name}（rev ${item.revision}）。whale-eye-fast skill 已刷新；需要最新内容时重新加载它或用 whale_playbook_get 读取。`
+        return `已保存 playbook ${item.name}（rev ${item.revision}）。whale-eye-fast skill 已刷新；需要最新内容时重新加载它或用 whale({action:"whale_playbook_get", args:{name:"${item.name}"}}) 读取。`
       } catch (error) {
         return `保存 playbook 失败: ${error?.message ?? error}`
       }
@@ -1034,11 +1261,413 @@ export function createTools(ctx, config, hooks = {}) {
     },
   })
 
-  return [
-    shotTool, tileTool, controlsTool, actTool, clickTool, moveTool, dragTool, scrollTool,
+  const playbookApplyTool = defineTool({
+    name: 'whale_playbook_apply',
+    description: '只执行一条 playbook 的 prep 低风险准备动作：按文字找目标、滚动露出目标、平滑移动鼠标，或按方向滚动；不点击、不输入、不按键。'
+      + '必须先用 action whale_playbook_get 读过，并确认当前窗口/页面符合 when；prep 只负责准备，真正点哪里仍由模型决定。成功后只回简短结果，默认不附图，显式 observe:true 才附图。',
+    parameters: {
+      name: { type: 'string', required: true, description: 'playbook 名称，如 save-image' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
+    },
+    output: receiptOutput,
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      let item
+      try {
+        item = playbookStore.get(args.name)
+      } catch (error) {
+        return `读取 playbook 失败: ${error?.message ?? error}`
+      }
+      if (!item) return `没有 playbook ${args.name}。用 whale({action:"whale_playbook_list"}) 查看已保存名称。`
+      const prep = Array.isArray(item.prep) ? item.prep : []
+      if (prep.length === 0) {
+        return `playbook ${item.name} 没有 prep；它只有文字步骤，请按 action whale_playbook_get 的步骤由模型执行。`
+      }
+      const startedAt = Date.now()
+      const plan = actionReceiptPlan(args, config)
+      const startFrame = plan.captureBefore ? tryGrabFrameRgb() : null
+      const done = []
+      const fail = async (index, errorText, prepared) => {
+        const before = prepared?.startFrame ?? startFrame
+        const frame = prepared?.frame ?? tryGrabFrameRgb()
+        const receipt = await attachPreparationReceipt(exec, { startFrame: before, frame }, 'playbook-prep', { attach: plan.image })
+        const prefix = done.length ? `已准备: ${done.join('；')}。` : ''
+        const text = `${prefix}第 ${index + 1} 个 prep 失败: ${errorText}；未点击任何东西。`
+        if (plan.activeObserve) startActionObservation(exec, plan.image && receipt?.image ? frame : before, 'playbook-prep', startedAt)
+        return receipt?.image ? { text, image: receipt.image } : { text }
+      }
+
+      for (let i = 0; i < prep.length; i++) {
+        const step = prep[i]
+        try {
+          if (step.action === 'scroll') {
+            const { mapping } = ensureMapping()
+            const point = { x: mapping.screenX + mapping.screenW / 2, y: mapping.screenY + mapping.screenH / 2 }
+            scrollAt(mapping, point, { deltaY: (step.direction === 'up' ? -1 : 1) * step.notches * 120 })
+            await sleep(500)
+            done.push(`滚动${step.direction === 'up' ? '向上' : '向下'} ${step.notches} 格`)
+            continue
+          }
+          const prepared = await prepareTarget(step.target, {
+            reveal: step.action === 'reveal',
+            direction: step.direction,
+            maxScrolls: step.maxScrolls,
+            move: true,
+            hoverMs: step.hoverMs,
+          })
+          if (!prepared.found || prepared.error) {
+            return await fail(i, prepared.error ?? '没有找到目标', prepared)
+          }
+          await attachPreparationReceipt(exec, prepared, 'playbook-prep', { attach: false })
+          done.push(`${step.action} ${targetLabel(prepared.hit)}`)
+          await sleep(150)
+        } catch (error) {
+          return await fail(i, error?.message ?? String(error))
+        }
+      }
+
+      const finalFrame = tryGrabFrameRgb()
+      const receipt = await attachPreparationReceipt(exec, { startFrame, frame: finalFrame }, 'playbook-prep', { attach: plan.image })
+      const text = `已执行 playbook ${item.name}（${done.length} 个 prep，未点击）`
+      if (plan.activeObserve) startActionObservation(exec, plan.image ? finalFrame : startFrame, 'playbook-prep', startedAt)
+      return receipt?.image ? { text, image: receipt.image } : { text }
+    },
+  })
+
+  const LOOKAHEAD_ACTION_NAMES = new Set([
+    'screen_click', 'screen_move', 'screen_drag', 'screen_scroll',
+    'screen_type', 'screen_key', 'screen_hotkey',
+  ])
+  const LOOKAHEAD_DESCRIPTION_SUFFIX = ' 可选 purpose（这一步要做什么）和 expect（动作成功后的验收条件）。提供 expect 后，插件会验证当前动作，并在这期间后台预测、自动执行低风险下一步；不要自己再写下一步。'
+  const LOOKAHEAD_EXPECT_PARAM = {
+    type: 'object',
+    additionalProperties: true,
+    description: '可选：动作成功后的验收条件。支持 resultOk、regionChanged / regionUnchanged、textVisible / textGone、windowTitle、fileExists / fileChanged，以及 all / any / not；提供后启用异步下一步预测。',
+  }
+
+  function stripLookaheadArgs(args) {
+    const next = { ...(args ?? {}) }
+    delete next.expect
+    delete next.purpose
+    return next
+  }
+
+  function toolTextOf(value) {
+    if (typeof value === 'string') return value
+    if (value && typeof value === 'object' && typeof value.text === 'string') return value.text
+    return ''
+  }
+
+  function toolLooksFailed(value) {
+    const text = toolTextOf(value)
+    const firstLine = text.split('\n').map((line) => line.trim()).find(Boolean) ?? ''
+    // 成功回执首行是“已点击/已输入/...”这类结果；目标名或控件名里出现“失败/无法”不能算操作失败。
+    if (firstLine.startsWith('已')) return false
+    return /(失败|未找到|未点击|未执行|未能|不支持|只能选一种|不完整|无法|没有可用|拒绝|路径不存在)/.test(text)
+  }
+
+  async function attachLookaheadFrame(exec, frame, name) {
+    if (!frame) return null
+    const saved = saveFramePng(frame, name)
+    return await attachPng(exec, saved.path, name)
+  }
+
+  async function snapshotForExpectation(frame, title, needs) {
+    const snapshot = {
+      frame: frame ?? null,
+      mapping: frame?.mapping ?? null,
+      foregroundWindow: { title: title ?? null },
+    }
+    if (!needs?.ocr) return snapshot
+    if (!frame) {
+      snapshot.ocrLines = []
+      snapshot.ocr = { ok: false, error: '没有可做 OCR 的画面' }
+      return snapshot
+    }
+    try {
+      const saved = saveFramePng(frame, 'verify-ocr')
+      const ocr = await readScreenText(saved.path)
+      if (!ocr?.ok) {
+        snapshot.ocrLines = []
+        snapshot.ocr = { ok: false, error: ocr?.error ?? 'OCR 失败' }
+        return snapshot
+      }
+      const elements = buildOcrElements({
+        ocrLines: ocr.lines,
+        mapping: frame.mapping,
+        maxOcrLines: 100,
+        ocrTotal: ocr.total,
+      })
+      snapshot.ocrLines = elements.ocr
+      snapshot.ocr = { ok: true }
+    } catch (error) {
+      snapshot.ocrLines = []
+      snapshot.ocr = { ok: false, error: String(error?.message ?? error) }
+    }
+    return snapshot
+  }
+
+  /** Run only the low-risk tools the prediction policy may allow. */
+  function runPredictedAction(action, exec, mapping) {
+    if (!mapping) throw new Error('预测动作没有可用画面映射')
+    const args = { ...(action.args ?? {}) }
+    const tool = action.tool
+    if (tool === 'screen_scroll') {
+      const point = scrollAt(mapping, args, { deltaY: args.deltaY, deltaX: args.deltaX })
+      return `预测滚动 (${point.x}, ${point.y})，deltaY=${args.deltaY ?? 0}`
+    }
+    if (tool === 'screen_move') {
+      const point = moveTo(mapping, args)
+      return `预测移动鼠标到 (${point.x}, ${point.y})`
+    }
+    if (tool === 'screen_key') {
+      pressKeyName(args.key, { count: args.count })
+      return `预测按键 ${args.key}${args.count && Number(args.count) > 1 ? ` ×${args.count}` : ''}`
+    }
+    if (tool === 'screen_click') {
+      let clickArgs = args
+      let detail = ''
+      if (args.ref !== undefined) {
+        if (['x', 'y', 'imgX', 'imgY'].some((key) => args[key] !== undefined)) {
+          throw new Error('预测点击的 ref 和坐标不能同时给')
+        }
+        const resolved = resolveControlRef(exec, args.ref)
+        if (resolved.error) throw new Error(resolved.error)
+        const current = foregroundWindow()
+        if (resolved.entry.windowTitle && current?.title && resolved.entry.windowTitle !== current.title) {
+          throw new Error('预测点击的控件来自另一个窗口')
+        }
+        clickArgs = { ...args, x: resolved.ref.x, y: resolved.ref.y }
+        delete clickArgs.imgX
+        delete clickArgs.imgY
+        detail = ` ${resolved.ref.id} ${resolved.ref.name || ''}`.trimEnd()
+      }
+      if (args.window) {
+        const w = windowHandleByTitle(args.window)
+        if (!w) throw new Error(`预测点击找不到窗口「${args.window}」`)
+        if (!focusWindow(w.handle ?? w)) throw new Error(`预测点击无法聚焦窗口「${args.window}」`)
+      }
+      const point = clickAt(mapping, clickArgs, { button: args.button, count: args.count })
+      return `预测单击 (${point.x}, ${point.y})${detail}`
+    }
+    throw new Error(`预测动作执行器不支持 ${tool}`)
+  }
+
+  /**
+   * A predicted coordinate is based on the screen before the current action.
+   * After that action settles, reject it if the target area changed enough
+   * that the old coordinate may no longer point at the same control.
+   */
+  async function predictedActionStillFresh(action, previousResult) {
+    if (action?.origin !== 'predicted') return true
+    if (action.tool !== 'screen_click' && action.tool !== 'screen_scroll') return true
+    if (!previousResult?.beforeFrame || !previousResult?.afterFrame) return false
+    const args = action.args ?? {}
+    let point = null
+    if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y))) {
+      point = { x: Number(args.x), y: Number(args.y) }
+    } else if (Number.isFinite(Number(args.imgX)) && Number.isFinite(Number(args.imgY)) && previousResult.afterFrame.mapping) {
+      const converted = imageToScreen(previousResult.afterFrame.mapping, Number(args.imgX), Number(args.imgY))
+      point = { x: converted.x, y: converted.y }
+    } else if (args.ref !== undefined) {
+      const resolved = resolveControlRef(exec, args.ref)
+      if (resolved.error) return false
+      point = { x: resolved.ref.x, y: resolved.ref.y }
+    }
+    if (!point) return false
+    const region = {
+      x: point.x - 40, y: point.y - 40, width: 80, height: 80,
+    }
+    const before = await snapshotForExpectation(previousResult.beforeFrame, previousResult.beforeTitle, { ocr: false })
+    const after = await snapshotForExpectation(previousResult.afterFrame, previousResult.afterTitle, { ocr: false })
+    const info = regionChangeInfo(before, after, { region, pixelThreshold: 30 })
+    if (!info.ok) return false
+    return info.changedFraction < 0.08
+  }
+
+  function withLookahead(tool) {
+    if (!LOOKAHEAD_ACTION_NAMES.has(tool.name) || config.asyncLookahead === false) return tool
+    const originalExecute = tool.execute
+    return {
+      ...tool,
+      description: `${tool.description}${LOOKAHEAD_DESCRIPTION_SUFFIX}`,
+      parameters: addLookaheadParameters(tool.parameters, {
+        purpose: { type: 'string', description: '可选：这一步要做什么；预测执行点击时必须能说明意图' },
+        expect: LOOKAHEAD_EXPECT_PARAM,
+      }),
+      async execute(args, exec) {
+        const originalArgs = stripLookaheadArgs(args)
+        const expect = args?.expect
+        if (expect === undefined || expect === null) {
+          return originalExecute.call(tool, originalArgs, exec)
+        }
+        const expectCheck = validateExpectation(expect)
+        if (expectCheck.ok !== true) {
+          // 非法 expect 不能静默降级成“已执行但未验收”；先拒绝执行，避免误操作。
+          return { text: `未执行：expect 参数不合法（${expectCheck.reason ?? '格式不正确'}）；请修正 expect 或省略它。` }
+        }
+        const initialFrame = tryGrabFrameRgb()
+        if (!initialFrame) return originalExecute.call(tool, originalArgs, exec)
+        const initialImage = await attachLookaheadFrame(exec, initialFrame, 'lookahead-before')
+        if (!initialImage) return originalExecute.call(tool, originalArgs, exec)
+
+        const actionArgs = originalArgs
+        const currentAction = {
+          tool: tool.name,
+          args: actionArgs,
+          expect,
+          origin: 'current',
+          ...(typeof args.purpose === 'string' && args.purpose.trim() ? { purpose: args.purpose.trim() } : {}),
+        }
+        const startedAt = Date.now()
+        let latestFrame = initialFrame
+        let actionStarted = false
+        let executedToolResult = null
+        let actionFailed = false
+        let actionError = null
+        let pipeline
+        try {
+          pipeline = await runLookaheadPipeline({
+            firstAction: currentAction,
+            predictionTimeoutMs: config.asyncLookaheadTimeoutMs,
+            maxSteps: config.asyncLookaheadMaxSteps,
+            signal: exec?.signal,
+            predictNext: async (action, { signal }) => {
+              if (!latestFrame) return null
+              const image = latestFrame === initialFrame
+                ? initialImage
+                : await attachLookaheadFrame(exec, latestFrame, 'lookahead-predict')
+              if (!image) return null
+              return await predictNextAction({
+                ctx, exec, currentAction: action, image,
+                mapping: latestFrame.mapping,
+                policy: {},
+                signal,
+                logger: ctx.logger,
+              })
+            },
+            execute: async (action) => {
+              const stepStartedAt = Date.now()
+              const beforeFrame = latestFrame
+              const beforeTitle = foregroundWindow()?.title ?? null
+              let toolResult
+              let ok
+              let settleMs
+              if (action.origin === 'predicted') {
+                // 预测动作执行失败时直接抛出，由 pipeline 记为 execute-failed；
+                // 避免把执行失败误当成 expect 验收失败继续走验收流程。
+                const detail = runPredictedAction(action, exec, beforeFrame?.mapping)
+                toolResult = { text: `[异步预测] ${detail}` }
+                ok = true
+                settleMs = config.asyncLookaheadNextSettleMs
+              } else {
+                actionStarted = true
+                try {
+                  toolResult = await originalExecute.call(tool, { ...actionArgs, observe: false }, exec)
+                } catch (error) {
+                  actionFailed = true
+                  actionError = error
+                  throw error
+                }
+                executedToolResult = toolResult
+                settleMs = config.observeDelayMs
+                ok = !toolLooksFailed(toolResult)
+              }
+              await sleep(settleMs)
+              let afterFrame = tryGrabFrameRgb()
+              // Preserve the original receipt behavior for slow repaints: a
+              // short second look before deciding that nothing changed.
+              if (action.origin !== 'predicted' && afterFrame && beforeFrame && !framesChanged(beforeFrame, afterFrame)) {
+                await sleep(800)
+                const retry = tryGrabFrameRgb()
+                if (retry) afterFrame = retry
+              }
+              if (afterFrame) latestFrame = afterFrame
+              const afterTitle = foregroundWindow()?.title ?? null
+              return { toolResult, ok, beforeFrame, afterFrame, beforeTitle, afterTitle, startedAt: stepStartedAt }
+            },
+            verify: async (action, result) => {
+              // 当前动作本身没成功时，不再继续预测链，也不把失败说成“expect 未通过”。
+              if (result?.ok !== true) return { ok: false, reason: '当前动作执行失败' }
+              const needs = expectationNeeds(action.expect)
+              const before = await snapshotForExpectation(result.beforeFrame, result.beforeTitle, needs)
+              const after = await snapshotForExpectation(result.afterFrame, result.afterTitle, needs)
+              return await checkExpectation(action.expect, {
+                before,
+                after,
+                result: { ok: result.ok === true },
+                actionStartedAt: result.startedAt,
+              })
+            },
+            assessSafety: (action) => assessPredictedAction(action, {}),
+            isStillValid: (action, { previousResult }) => predictedActionStillFresh(action, previousResult),
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`[dsh-whale-eye] lookahead aborted: ${error?.message ?? error}`)
+          if (actionFailed) throw actionError
+          if (executedToolResult !== null) return executedToolResult
+          if (actionStarted) return { text: `动作已开始，但异步预测内部失败，未重试以避免重复操作：${error?.message ?? error}` }
+          if (exec?.signal?.aborted) return { text: '未执行：动作已取消（信号已中止）' }
+          return originalExecute.call(tool, originalArgs, exec)
+        }
+        if (actionFailed) throw actionError
+        if (!pipeline || pipeline.executed.length === 0) {
+          // 取消/中止导致一步都没执行时，绝不能再回退执行原动作。
+          if (exec?.signal?.aborted || pipeline?.stoppedReason === 'aborted') {
+            return { text: '未执行：动作已取消（信号已中止）' }
+          }
+          return originalExecute.call(tool, originalArgs, exec)
+        }
+        const records = pipeline.executed
+        const first = records[0].result
+        const base = first?.toolResult
+        const out = typeof base === 'object' && base !== null
+          ? { ...base, text: toolTextOf(base) }
+          : { text: toolTextOf(base) }
+        let text = appendLookaheadNotes(out.text, records, pipeline.stoppedReason, { hasExpect: Boolean(args?.expect) })
+        const plan = actionReceiptPlan(args, config)
+        if (latestFrame) {
+          if (plan.image) {
+            const changed = framesChanged(initialFrame, latestFrame)
+            if (changed) {
+              const saved = saveFramePng(latestFrame, `after-${tool.name}`)
+              const image = await attachPng(exec, saved.path, `after-${tool.name}`)
+              last = { mapping: latestFrame.mapping, screenW: latestFrame.screenW, screenH: latestFrame.screenH }
+              if (image) out.image = image
+              else text += `\n截图: ${saved.path}（${latestFrame.width}x${latestFrame.height}）`
+            } else {
+              delete out.image
+            }
+            startActiveObservation(exec, latestFrame, tool.name, startedAt)
+          } else if (plan.activeObserve) {
+            // 文本回执没有给模型看结果图：用动作前画面作为基线继续观察，让后续变化通过瓦片注入。
+            startActionObservation(exec, initialFrame, tool.name, startedAt)
+          }
+        }
+        out.text = text
+        return out
+      },
+    }
+  }
+
+  function addLookaheadParameters(parameters, extras) {
+    if (parameters && parameters.type === 'object' && parameters.properties) {
+      return {
+        ...parameters,
+        properties: { ...parameters.properties, ...extras },
+      }
+    }
+    return { ...(parameters ?? {}), ...extras }
+  }
+
+  const baseTools = [
+    shotTool, tileTool, controlsTool, actTool, clickTool, prepareTool, moveTool, dragTool, scrollTool,
     typeTool, keyTool, hotkeyTool, seqTool,
     streamStartTool, streamStopTool, streamFramesTool,
     modeTool,
-    playbookListTool, playbookGetTool, playbookSaveTool, playbookNoteTool, playbookDeleteTool,
+    playbookListTool, playbookGetTool, playbookSaveTool, playbookNoteTool, playbookDeleteTool, playbookApplyTool,
   ]
+  const wrappedTools = baseTools.map(withLookahead)
+  return [createWhaleEngine({ primitives: wrappedTools })]
 }

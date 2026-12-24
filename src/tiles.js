@@ -146,7 +146,7 @@ export function changedTilesBetween(before, after, grid, options = {}) {
 /** 工具结果里的紧凑索引说明。 */
 export function formatTileIndex(grid) {
   return `瓦片索引 ${grid.cols}x${grid.rows}（重叠 ${Math.round(grid.overlap * 100)}%）：r1c1 左上，行号向下、列号向右；单块约 ${grid.tileWidth}x${grid.tileHeight} 屏幕像素。`
-    + ' 需要看清局部时调用 screen_tile({ids:["r2c2"]})；可一次合并相邻 1–4 块，不要一次取完整屏。'
+    + ' 需要看清局部时，在 observe 里传 tileIds:["r2c2"]；可一次合并相邻 1–4 块，不要一次取完整屏。'
 }
 
 /**

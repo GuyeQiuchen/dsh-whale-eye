@@ -1,7 +1,7 @@
 /**
  * 动作封装：坐标统一解析（屏幕坐标或截图坐标），动作落到 win32 的 SendInput 上。
  */
-import { click, drag, scroll, typeText, pressKey, hotkey, moveCursor } from './win32.js'
+import { click, drag, scroll, typeText, pressKey, hotkey, moveCursorHuman } from './win32.js'
 import { imageToScreen } from './mapping.js'
 
 /**
@@ -42,7 +42,7 @@ export function scrollAt(mapping, point, { deltaY = 0, deltaX = 0 } = {}) {
 
 export function moveTo(mapping, point) {
   const p = resolvePoint(mapping, point)
-  moveCursor(p.x, p.y)
+  moveCursorHuman(p.x, p.y)
   return p
 }
 

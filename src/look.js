@@ -212,6 +212,6 @@ export function formatOcrSection(input = {}) {
     })
   }
 
-  lines.push('说明: OCR 是图片的文字加强，坐标是屏幕物理像素；不读取控件。控件读取用 screen_controls，操作用 screen_act 或 screen_click 的 U 编号。')
+  lines.push('说明: OCR 是图片的文字加强，坐标是屏幕物理像素；不读取控件。要读控件用 observe({controls:true})，操作时把 U 编号给 click 的 ref。')
   return lines.join('\n')
 }

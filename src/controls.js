@@ -55,7 +55,7 @@ export function buildControlRefs(controls = []) {
 export function formatForegroundControls(payload) {
   if (!payload || payload.ok === false) {
     const error = oneLine(payload?.error || '未知错误', 200)
-    return `读取前台控件失败：${error}。继续用 screen_shot`
+    return `读取前台控件失败：${error}。继续用 observe 截图`
   }
 
   const win = payload.window ?? {}
@@ -87,7 +87,7 @@ export function formatForegroundControls(payload) {
         + (state.length ? `  ${state.join(' ')}` : ''),
     )
   })
-  lines.push('坐标是屏幕物理像素；U 编号可以给 screen_click 的 ref 直接点击中心；控件来自 UI Automation 快照，操作前先看画面确认')
+  lines.push('坐标是屏幕物理像素；U 编号可以给 click 的 ref 直接点击中心；控件来自 UI Automation 快照，操作前先看画面确认')
   return lines.join('\n')
 }
 
@@ -223,6 +223,6 @@ export function formatControlActResult(result) {
   if (focusPath) lines.push(`当前聚焦: ${focusPath}`)
   lines.push(`已完成 ${done} 步`)
   if (result?.screenshot) lines.push(`当前画面: ${result.screenshot}`)
-  lines.push('看画面后用 screen_controls 重新定位，再继续剩余步骤')
+  lines.push('看画面后用 observe({controls:true}) 重新定位，再继续剩余步骤')
   return lines.join('\n')
 }

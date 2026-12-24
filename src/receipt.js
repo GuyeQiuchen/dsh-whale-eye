@@ -12,7 +12,6 @@ export const RECEIPT_CHANGE_THRESHOLD = 0.00003
 export const screenshotImageSchema = {
   type: 'object',
   additionalProperties: false,
-  required: true,
   properties: {
     attachmentId: { type: 'string', required: true },
     mediaType: {
@@ -75,8 +74,9 @@ export async function routeAcceptsImages(ctx, exec) {
   try {
     const agent = exec?.agent
     const routed = agent?.session?.requestHeader?.()?.config
-    const provider = routed?.provider ?? agent?.options?.provider
-    const model = routed?.model ?? agent?.options?.model
+    const current = agent?.model?.current?.()
+    const provider = current?.provider ?? routed?.provider ?? agent?.options?.provider
+    const model = current?.model ?? routed?.model ?? agent?.options?.model
     const llm = typeof ctx?.get === 'function' ? ctx.get('llm') : undefined
     if (!provider || !model || !llm) return false
     const info = await llm.resolveModelInfo(provider, model, exec?.signal)
