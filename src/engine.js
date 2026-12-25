@@ -60,7 +60,7 @@ const TOOL_DESCRIPTION = [
   '流程：stream（op: start/stop/frames/mode）、playbook（op: list/get/save/note/delete/apply）',
   '高级：advanced（应急调用底层 screen_* 动作；正常桌面任务优先用上面的高层意图）',
   'help：查看完整参数；例如 whale({action:"help", args:{name:"click"}})',
-  '规则：先看后操作；图片坐标用 imgX/imgY，屏幕坐标用 x/y；动作成功后回“已执行”，失败给原因；默认附动作结束后的结果图，observe:false 才跳过并关闭这次动作后的主动观察；回执带图时，那张图就是动作完成后的结果画面，可直接用于判断，不要仅为确认再截屏；只有 expect 失败或未确认、画面看不清，或需要 OCR/控件/放大细节时才 observe；动作后默认继续观察 10 秒，画面变化会由插件注入变化瓦片（activeObserveMs=0 可关闭）；提供 expect 时启用异步下一步预测与验收；图片已随结果返回，不必再 read_image；动作型任务建议 reasoningEffort 开 low/medium。',
+  '规则：先看后操作；图片坐标用 imgX/imgY，屏幕坐标用 x/y；动作成功后回“已执行”，失败给原因；默认附动作结束后的结果图，observe:false 才跳过并关闭这次动作后的主动观察；回执带图时，那张图就是动作完成后的结果画面，可直接用于判断，不要仅为确认再截屏；只有 expect 失败或未确认、画面看不清，或需要 OCR/控件/放大细节时才 observe；动作后默认继续观察 10 秒，画面一有变化，插件就会立刻唤醒你并把变化瓦片送入下一步，不需要先等下一个动作（activeObserveMs=0 可关闭）；提供 expect 时启用异步下一步预测与验收；图片已随结果返回，不必再 read_image；动作型任务建议 reasoningEffort 开 low/medium。',
 ].join('\n')
 
 function isObject(value) {
@@ -251,7 +251,7 @@ export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
     },
     {
       name: 'click',
-      description: '点击。target 按可见文字找目标，默认找不到会滚动查找；ref 点最近一次 observe 返回的控件中心；也可以给截图/屏幕坐标。插件内部负责滚动露出、移动鼠标和点击；成功后回“已执行”，默认附动作结束后的结果图；画面有变化时由动作后的主动观察注入变化瓦片；不需要图时传 observe:false。target、ref 和坐标只能选一种。',
+      description: '点击。target 按可见文字找目标，默认找不到会滚动查找；ref 点最近一次 observe 返回的控件中心；也可以给截图/屏幕坐标。插件内部负责滚动露出、移动鼠标和点击；成功后回“已执行”，默认附动作结束后的结果图；画面有变化时由动作后的主动观察立刻唤醒下一步并送入变化瓦片；不需要图时传 observe:false。target、ref 和坐标只能选一种。',
       parameters: {
         ...TARGET_FIELDS,
         ...CLICK_OPTIONS,

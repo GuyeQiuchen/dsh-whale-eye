@@ -30,6 +30,22 @@ export function createChangeMessage(text, image) {
   }
 }
 
+/**
+ * 变化通知不等下一次工具动作：steer 把通知放进下一步输入并立刻唤醒驱动器。
+ * 当前正在生成/执行的步骤不打断，但下一步不用等模型再发动作；旧宿主才退回 inject。
+ */
+export function deliverChangeMessage(agent, message) {
+  if (typeof agent?.steer === 'function') {
+    agent.steer(message)
+    return 'steer'
+  }
+  if (typeof agent?.inject === 'function') {
+    agent.inject(message)
+    return 'inject'
+  }
+  return null
+}
+
 /** 新一轮用户消息开始时的提醒消息；使用 snapshot source，不冒充用户本人输入。 */
 export function createReminderMessage(text) {
   return {

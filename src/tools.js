@@ -10,7 +10,7 @@ import { startStream, stopStream, streamStatus, latestFrames, latestFramesRaw } 
 import { composeGrid } from './grid.js'
 import { cropRgb, fitRgb } from './png.js'
 import { buildTileGrid, selectTiles, formatTileIndex, makeCropMapping, changedTilesBetween } from './tiles.js'
-import { startActiveObserver, createChangeMessage } from './active-observe.js'
+import { startActiveObserver, createChangeMessage, deliverChangeMessage } from './active-observe.js'
 import { createPlaybookStore, renderPlaybookHint } from './playbooks.js'
 import { pickProcessFrames } from './process-frames.js'
 import { getMode, setMode, listModes } from './mode.js'
@@ -53,7 +53,7 @@ function sleep(ms) {
 /**
  * 动作回执策略（纯函数，便于回归测试）：
  * - 默认附动作结束后的结果图；显式 observe:false 才跳过；
- * - activeObserveMs>0 时，动作后继续观察并注入变化瓦片。
+ * - activeObserveMs>0 时，动作后继续观察；变化后立刻唤醒模型并注入变化瓦片。
  */
 export function actionReceiptPlan(args, config = {}) {
   const image = args?.observe !== false
@@ -259,15 +259,15 @@ export function createTools(ctx, config, hooks = {}) {
   }
 
   /**
-   * 动作回执返回后，继续看屏 10 秒。窗口内的变化由插件主动排进下一次 pre-step，
-   * 不更新 last（那张瓦片不是模型已经确认过的截图基准），避免旧 imgX 被误解释。
+   * 动作回执返回后，继续看屏 10 秒。窗口内发现变化就用 steer 唤醒模型并送入下一步，
+   * 不等模型再发下一次动作；不更新 last（那张瓦片不是模型已经确认过的截图基准），避免旧 imgX 被误解释。
    */
   function startActiveObservation(exec, baseline, actionName, windowStartedAt = Date.now()) {
     const agent = exec?.agent
     const totalMs = Math.max(0, Math.min(60000, Number(config.activeObserveMs ?? 0) || 0))
     const elapsedMs = Math.max(0, Date.now() - (Number(windowStartedAt) || Date.now()))
     const durationMs = Math.min(totalMs, totalMs - elapsedMs)
-    if (!agent || typeof agent.inject !== 'function' || !baseline || durationMs <= 0) return
+    if (!agent || (typeof agent.steer !== 'function' && typeof agent.inject !== 'function') || !baseline || durationMs <= 0) return
     stopActiveObservation(agent)
     let pendingId = null
 
@@ -309,7 +309,9 @@ export function createTools(ctx, config, hooks = {}) {
         // 同一观察窗口里，如果上一条注入还没被模型领走，就替换成最新画面，避免堆一串旧图。
         try {
           if (pendingId) agent.inbox?.remove?.(pendingId)
-          agent.inject(message)
+          const delivery = deliverChangeMessage(agent, message)
+          if (delivery === null) throw new Error('当前 agent 不支持 steer/inject')
+          if (delivery === 'inject') ctx.logger?.warn?.('[dsh-whale-eye] 当前宿主没有 agent.steer，变化通知只能等下一步，未能主动唤醒')
           pendingId = message.id
         } catch (error) {
           ctx.logger?.warn?.(`[dsh-whale-eye] 主动变化注入失败: ${error?.message ?? error}`)
@@ -321,7 +323,7 @@ export function createTools(ctx, config, hooks = {}) {
 
   /** 文本回执模式：用动作前画面作为变化观察基线，让动作后的第一次画面变化就能被瓦片注入捕获。 */
   function startActionObservation(exec, baseline, actionName, windowStartedAt = Date.now()) {
-    if (!exec?.agent || typeof exec.agent.inject !== 'function') return
+    if (!exec?.agent || (typeof exec.agent.steer !== 'function' && typeof exec.agent.inject !== 'function')) return
     const base = baseline ?? tryGrabFrameRgb()
     if (base) startActiveObservation(exec, base, actionName, windowStartedAt)
   }
