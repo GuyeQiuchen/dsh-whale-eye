@@ -60,7 +60,7 @@ const TOOL_DESCRIPTION = [
   '流程：stream（op: start/stop/frames/mode）、playbook（op: list/get/save/note/delete/apply）',
   '高级：advanced（应急调用底层 screen_* 动作；正常桌面任务优先用上面的高层意图）',
   'help：查看完整参数；例如 whale({action:"help", args:{name:"click"}})',
-  '规则：先看后操作；图片坐标用 imgX/imgY，屏幕坐标用 x/y；动作成功后只回“已执行”，失败给原因；默认不附图，显式 observe:true 才附结果图；动作后默认继续观察 10 秒，画面变化会由插件注入变化瓦片（activeObserveMs=0 可关闭）；提供 expect 时启用异步下一步预测与验收；图片已随结果返回，不必再 read_image；动作型任务建议 reasoningEffort 开 low/medium。',
+  '规则：先看后操作；图片坐标用 imgX/imgY，屏幕坐标用 x/y；动作成功后回“已执行”，失败给原因；默认附动作结束后的结果图，observe:false 才跳过并关闭这次动作后的主动观察；回执带图时，那张图就是动作完成后的结果画面，可直接用于判断，不要仅为确认再截屏；只有 expect 失败或未确认、画面看不清，或需要 OCR/控件/放大细节时才 observe；动作后默认继续观察 10 秒，画面变化会由插件注入变化瓦片（activeObserveMs=0 可关闭）；提供 expect 时启用异步下一步预测与验收；图片已随结果返回，不必再 read_image；动作型任务建议 reasoningEffort 开 low/medium。',
 ].join('\n')
 
 function isObject(value) {
@@ -86,6 +86,7 @@ function asResult(value) {
 }
 
 const FAILURE_TEXT = /(失败|未找到|未点击|未执行|未能|不支持|只能选一种|不完整|无法|没有可用|拒绝|路径不存在|参数不对|参数错误|不合法|未通过)/
+const RECEIPT_IMAGE_GUIDANCE = '这张图就是动作完成后的结果画面，可直接用于判断；不要仅为确认再截屏。'
 
 function looksFailed(text) {
   return FAILURE_TEXT.test(String(text ?? ''))
@@ -112,16 +113,16 @@ function operationReceipt(label, result, expect) {
       text: `[${label}] 结果: 失败\n${base.text}`,
     }
   }
-  // 正常成功只回一句“已执行”；只保留异步预测尾注和图片回退路径，去掉重复的状态头和低层细节。
-  const extra = lines.filter((line) => line.startsWith('[异步预测]') || line.startsWith('截图: '))
+  // 正常成功首行只留“已执行”；只保留异步预测尾注和图片回退路径，图片和回执提示由 base 另行附带。
+  const extra = lines.filter((line) => line.startsWith('[异步预测]') || line.startsWith('截图: ') || line.startsWith('动作后最终画面: '))
   if (expect) {
     let status
     if (predictionFailed) status = '已执行，后续预测步骤失败'
     else if (firstVerified) status = '已执行，expect 通过'
     else status = '已执行，验收状态未确认'
-    return { ...base, text: [status, ...extra].join('\n') }
+    return { ...base, text: [status, ...extra].join('\n') + (base.image ? `\n[回执] ${RECEIPT_IMAGE_GUIDANCE}` : '') }
   }
-  return { ...base, text: ['已执行', ...extra].join('\n') }
+  return { ...base, text: ['已执行', ...extra].join('\n') + (base.image ? `\n[回执] ${RECEIPT_IMAGE_GUIDANCE}` : '') }
 }
 
 const TARGET_SCHEMA = {
@@ -146,7 +147,7 @@ const CLICK_OPTIONS = {
 }
 
 const OBSERVE_OPTIONS = {
-  observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图（动作成功本身只回“已执行”）' },
+  observe: { type: 'boolean', description: '动作后是否附结果图片，默认 true；传 false 才不附图并关闭这次动作后的主动观察；回执图就是动作后的结果画面' },
   purpose: { type: 'string', description: '可选：这一步要做什么' },
   expect: { type: 'object', description: '可选：成功验收条件；提供后启用异步下一步预测' },
 }
@@ -155,7 +156,7 @@ const OBSERVE_OPTIONS_KEY_TYPE = {
   ...OBSERVE_OPTIONS,
   observe: {
     type: 'boolean',
-    description: '是否附结果图片，默认 false；传 true 才回图，也可以之后单独 observe',
+    description: '是否附结果图片，默认 true；传 false 才不附图并关闭这次动作后的主动观察；需要动作后画面时保持默认，不要事后仅为确认再截屏',
   },
 }
 
@@ -250,7 +251,7 @@ export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
     },
     {
       name: 'click',
-      description: '点击。target 按可见文字找目标，默认找不到会滚动查找；ref 点最近一次 observe 返回的控件中心；也可以给截图/屏幕坐标。插件内部负责滚动露出、移动鼠标和点击；成功后只回“已执行”，画面有变化时由动作后的主动观察注入变化瓦片。target、ref 和坐标只能选一种。',
+      description: '点击。target 按可见文字找目标，默认找不到会滚动查找；ref 点最近一次 observe 返回的控件中心；也可以给截图/屏幕坐标。插件内部负责滚动露出、移动鼠标和点击；成功后回“已执行”，默认附动作结束后的结果图；画面有变化时由动作后的主动观察注入变化瓦片；不需要图时传 observe:false。target、ref 和坐标只能选一种。',
       parameters: {
         ...TARGET_FIELDS,
         ...CLICK_OPTIONS,
@@ -264,7 +265,7 @@ export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
     },
     {
       name: 'type',
-      description: '输入文本。没有目标时发给当前前台焦点。给了 target/ref/坐标时会先自动点击聚焦，确认聚焦点击没有失败后才输入；聚焦失败则停止，不输入。成功后只回“已执行”，默认不附图；要确认就之后单独 observe，或传 observe:true。',
+      description: '输入文本。没有目标时发给当前前台焦点。给了 target/ref/坐标时会先自动点击聚焦，确认聚焦点击没有失败后才输入；聚焦失败则停止，不输入。成功后回“已执行”，默认附动作后的结果图；不需要时传 observe:false，不要事后仅为确认再截屏。',
       parameters: {
         text: { type: 'string', required: true, description: '要输入的文本' },
         perCharDelayMs: { type: 'number', description: '逐字间隔毫秒，默认 0' },
@@ -298,7 +299,7 @@ export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
     },
     {
       name: 'key',
-      description: '按键。keys 是键名数组：一项是单键，如 ["enter"]；多项是同时按下的组合键，如 ["ctrl","s"]。单键可用 count 重复；组合键不支持 count。成功后只回“已执行”，默认不附图；要确认就之后单独 observe，或传 observe:true。',
+      description: '按键。keys 是键名数组：一项是单键，如 ["enter"]；多项是同时按下的组合键，如 ["ctrl","s"]。单键可用 count 重复；组合键不支持 count。成功后回“已执行”，默认附动作后的结果图；不需要时传 observe:false，不要事后仅为确认再截屏。',
       parameters: {
         keys: { type: 'array', required: true, items: { type: 'string' }, description: '键名数组，如 ["enter"] 或 ["ctrl","s"]' },
         count: { type: 'number', description: '单键的按击次数，默认 1' },
@@ -390,7 +391,7 @@ export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
         tags: { type: 'array', items: { type: 'string' }, description: 'save：标签' },
         prep: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'save：只允许 reveal/scroll/move 的低风险准备动作' },
         outcome: { type: 'string', enum: ['success', 'failure'], description: 'note：这次使用的结果' },
-        observe: { type: 'boolean', description: 'apply：画面变化时是否附图，默认 true' },
+        observe: { type: 'boolean', description: 'apply：画面变化时是否附图，默认 true；传 false 才不附图并关闭 prep 后的主动观察' },
       },
       async execute(args, exec) {
         if (args.op === 'list') return await invoke('whale_playbook_list', {}, exec)

@@ -163,7 +163,7 @@ function buildDescription(commands, { groups, meta }) {
   lines.push(
     '',
     'help：不带 args.name 时列出动作；传 args.name（例如 screen_click）看某个动作的完整说明和参数。',
-    '规则：先看后操作；图片坐标用 imgX/imgY，屏幕坐标用 x/y；动作成功后只回“已执行”；默认不附图，显式 observe:true 才附结果图（observe:false 可关闭动作后的变化观察）；部分操作支持 purpose 和 expect（异步下一步预测）；图片已随结果返回，不必再 read_image；本会话 reasoningEffort 建议 low/medium。',
+    '规则：先看后操作；图片坐标用 imgX/imgY，屏幕坐标用 x/y；动作成功后回“已执行”；默认附动作结束后的结果图（observe:false 可跳过并关闭这次动作后的主动观察）；部分操作支持 purpose 和 expect（异步下一步预测）；图片已随结果返回，不必再 read_image；本会话 reasoningEffort 建议 low/medium。',
   )
   return lines.join('\n')
 }

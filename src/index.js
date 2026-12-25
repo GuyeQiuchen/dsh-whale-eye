@@ -23,7 +23,7 @@ export const inject = ['tools', 'attachments']
 export const Config = hasHostRuntime
   ? z.object({
     shotDir: z.string().description('截图存哪里，默认系统临时目录下的 dsh-whale-eye/shots'),
-    observeDelayMs: z.number().default(1000).description('显式 observe:true 取动作结果图前等多久（毫秒），也用于 expect 验收的稳定等待；默认动作回执不取图，不受此延迟影响'),
+    observeDelayMs: z.number().default(250).description('动作回执取结果图前等多久（毫秒，默认 250）；第一帧没看到变化时会再等 250 毫秒确认，默认回执总等待最多约 500 毫秒；也用于 expect 验收的稳定等待；传 observe:false 才跳过'),
     activeObserveMs: z.number().default(10000).description('动作后继续观察多少毫秒并持续注入变化瓦片/全屏图；默认 10000（开启）；设为 0 关闭'),
     activeObservePollMs: z.number().default(500).description('主动观察的取帧间隔（毫秒）'),
     playbookDir: z.string().description('playbook 存哪里，默认 $DSH_HOME/whale-eye/playbooks（没有 DSH_HOME 时用 ~/.dsh/whale-eye/playbooks）'),

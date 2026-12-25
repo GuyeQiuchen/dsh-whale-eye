@@ -52,13 +52,11 @@ function sleep(ms) {
 
 /**
  * 动作回执策略（纯函数，便于回归测试）：
- * - 默认只回一句“已执行”，不抓图、不等待；
- * - 只有显式 observe:true 才取结果图片；
- * - activeObserveMs>0 且没有显式 observe:false 时，动作后继续观察并注入变化瓦片；
- *   这时需要抓一张动作前画面作为观察基线。
+ * - 默认附动作结束后的结果图；显式 observe:false 才跳过；
+ * - activeObserveMs>0 时，动作后继续观察并注入变化瓦片。
  */
 export function actionReceiptPlan(args, config = {}) {
-  const image = args?.observe === true
+  const image = args?.observe !== false
   const activeObserveMs = Math.max(0, Math.min(60000, Number(config?.activeObserveMs ?? 0) || 0))
   const activeObserve = args?.observe !== false && activeObserveMs > 0
   return { image, activeObserve, captureBefore: image || activeObserve }
@@ -216,15 +214,15 @@ export function createTools(ctx, config, hooks = {}) {
     return `「${hit.text}」（${source}）`
   }
 
-  /** 准备动作改变了画面时更新 last；只有显式请求时才附图。 */
+  /** 准备动作结束后更新 last；请求附图时总是附这一帧，即使画面没变。 */
   async function attachPreparationReceipt(exec, prep, name, { attach = true } = {}) {
     const finalFrame = prep?.frame
     const changed = Boolean(finalFrame && prep?.startFrame && framesChanged(prep.startFrame, finalFrame))
     if (finalFrame) last = { mapping: finalFrame.mapping, screenW: finalFrame.screenW, screenH: finalFrame.screenH }
-    if (!changed || !attach) return null
+    if (!finalFrame || !attach) return null
     const saved = saveFramePng(finalFrame, name)
     const image = await attachPng(exec, saved.path, name)
-    return { saved, image, changed: true }
+    return { saved, image, changed }
   }
 
   async function attachPng(exec, filePath, name) {
@@ -328,7 +326,7 @@ export function createTools(ctx, config, hooks = {}) {
     if (base) startActiveObservation(exec, base, actionName, windowStartedAt)
   }
 
-  /** 动作后的回执：只有显式 observe:true 才取图；默认文本回执不等待、不截图。 */
+  /** 动作后的回执：默认取动作结束后的结果图；显式 observe:false 才跳过。 */
   async function finishAction(exec, args, beforeFrame, actionName, startedAt, actionText = '已执行') {
     const plan = actionReceiptPlan(args, config)
     if (plan.image) {
@@ -340,39 +338,30 @@ export function createTools(ctx, config, hooks = {}) {
   }
 
   /**
-   * 动作后的显式图片回执（observe:true）：备选模式给单帧，连续模式给帧网格；
-   * 画面没变或没取到帧时只回文本。active observe 基线在图片模式下用当前画面。
+   * 动作后的图片回执：备选模式给单帧，连续模式给帧网格；取不到帧时只回文本。
+   * active observe 基线在图片模式下用当前画面。
    */
   async function observeAction(exec, beforeFrame, actionName, windowStartedAt = Date.now()) {
     if (getMode().observe === 'grid') {
       const ob = await observeContinuous(actionName)
       if (!ob) return {}
       if (ob.lastFrame) startActiveObservation(exec, ob.lastFrame, actionName, windowStartedAt)
-      const changed = beforeFrame && ob.lastFrame ? framesChanged(beforeFrame, ob.lastFrame) : true
-      if (!changed) return {}
       const image = await attachPng(exec, ob.path, actionName)
       return image
         ? { image }
         : { path: `${ob.path}（${ob.frames} 帧网格，${ob.changed}/${ob.frames} 帧有变化，阈值 ${(ob.threshold * 100).toFixed(0)}%）` }
     }
 
-    await sleep(Math.max(0, Number(config.observeDelayMs ?? 1000)))
+    await sleep(Math.max(0, Number(config.observeDelayMs ?? 250)))
     let after = tryGrabFrameRgb()
-    let changed = !beforeFrame || !after || framesChanged(beforeFrame, after)
-    if (after && beforeFrame && !changed) {
-      // 有些窗口重绘/加载比初始等待慢；没看到变化再确认一次，仍然没变就不附图。
-      await sleep(800)
+    if (after && beforeFrame && !framesChanged(beforeFrame, after)) {
+      // 有些窗口重绘/加载比初始等待慢；没看到变化再确认一次，仍然用这一帧作为结果图。
+      await sleep(250)
       const retry = tryGrabFrameRgb()
-      if (retry && framesChanged(beforeFrame, retry)) {
-        after = retry
-        changed = true
-      } else if (retry) {
-        after = retry
-      }
+      if (retry) after = retry
     }
     if (!after) return {}
     startActiveObservation(exec, after, actionName, windowStartedAt)
-    if (!changed) return {}
     const savedPng = saveFramePng(after, `after-${actionName}`)
     // 这张图已经成为模型刚看到的最新整屏图，后续的 imgX/imgY 以它为准。
     last = { mapping: after.mapping, screenW: after.screenW, screenH: after.screenH }
@@ -383,7 +372,7 @@ export function createTools(ctx, config, hooks = {}) {
   function receiptResult(actionText, receipt) {
     let text = actionText
     if (receipt?.image) return { text, image: receipt.image }
-    if (receipt?.path) text += `\n截图: ${receipt.path}`
+    if (receipt?.path) text += `\n动作后最终画面: ${receipt.path}`
     return { text }
   }
 
@@ -565,8 +554,8 @@ export function createTools(ctx, config, hooks = {}) {
   const actTool = defineTool({
     name: 'screen_act',
     description: '按控件执行一批 UI Automation 动作（不改动前先读控件用 screen_controls；截图仍是主路径）。'
-      + '一次传一组步骤，按顺序执行，中间不打断；成功后默认只回一行结果文字。显式 observe:true 时返回一张「过程图」，把起始、各步变化和结束/停住的画面拼成网格并作为图片附在结果里（当前模型路由不支持图片输入时只回路径）。'
-      + '失败时停在失败那一步，返回失败控件路径、当前聚焦控件和当前画面路径；需要现场图片时传 observe:true，用 screen_controls 重新定位后再继续剩余步骤。'
+      + '一次传一组步骤，按顺序执行，中间不打断；成功后默认附一张「过程图」，把起始、各步变化和结束/停住的画面拼成网格并作为图片附在结果里（当前模型路由不支持图片输入时只回路径）；不需要图时传 observe:false。'
+      + '失败时停在失败那一步，默认附现场图或过程图，并返回失败控件路径、当前聚焦控件和当前画面路径；传 observe:false 可关闭图片。需要继续时用 screen_controls 重新定位后再执行剩余步骤。'
       + `支持 ${CONTROL_ACTIONS.join(' / ')}；最多 ${MAX_CONTROL_STEPS} 步。setValue 写 value（只能写支持 ValuePattern 的输入框）；wait 用 ms。`
       + 'target 可组合 name（精确匹配，匹配前先看 screen_controls 的输出）、type（如 Button）、automationId、path（只保证在最近一次快照内有效），多个匹配时用 nth（从 0 开始）。'
       + '批次只使用一次初始快照，前台窗口变化、目标找不到或失败时才重读；初始快照默认最多 300 条、深度 20，可用 maxElements / maxDepth 调整（网页内容通常要深一些）。不保存控件 ID，也不保存进度。自绘界面、游戏或没暴露无障碍的窗口可能无法定位，这时退回 screen_shot/screen_click。',
@@ -599,7 +588,7 @@ export function createTools(ctx, config, hooks = {}) {
       stepDelayMs: { type: 'number', description: '动作之间等待毫秒，默认 120，范围 0–2000' },
       maxElements: { type: 'number', description: '读取控件树时最多保留多少条，默认 300，范围 1–300' },
       maxDepth: { type: 'number', description: '读取控件树的最大深度，默认 20，范围 0–20；网页内容通常要深一些' },
-      observe: { type: 'boolean', description: '是否附过程图/现场图，默认 false；传 true 才附图' },
+      observe: { type: 'boolean', description: '是否附过程图/现场图，默认 true；传 false 才不附图' },
     },
     output: receiptOutput,
     timeoutMs: 120000,
@@ -617,7 +606,7 @@ export function createTools(ctx, config, hooks = {}) {
       const beforeFrame = plan.captureBefore ? tryGrabFrameRgb() : null
       const wantProcess = plan.image
 
-      // 只有要过程图时才起连续采集；默认文本回执不额外起流、不拼图。
+      // 默认回执要过程图；observe:false 时才不额外起流、不拼图。
       const wasRunning = streamStatus().running
       let ownStream = null
       let startFrame = null
@@ -712,7 +701,7 @@ export function createTools(ctx, config, hooks = {}) {
     const clickedAt = Date.now()
     const started = wasRunning ? null : startStream({ fps: 5, bufferSize: 30, native: false })
     try {
-      await new Promise((r) => setTimeout(r, wasRunning ? config.observeDelayMs ?? 1000 : 1200))
+      await new Promise((r) => setTimeout(r, wasRunning ? config.observeDelayMs ?? 250 : 1200))
       const all = latestFramesRaw({ n: 30 })
       // 只要动作之后的帧（别人已经在跑的缓冲里可能有动作前的画面）
       const after = all.frames.filter((f) => f.at >= clickedAt)
@@ -743,7 +732,7 @@ export function createTools(ctx, config, hooks = {}) {
       + '选中、切换、点按钮用单击（count=1）。'
       + '播放/提交/打开这类触发动作只点一次，点完先看反馈再决定要不要补；重复点击会误触"播放后才出现"的按钮（上一集/暂停/悬停控件）。'
       + '给了 window（窗口标题片段）会先把该窗口切到前台再点，避免点到被别的窗口盖住的位置。'
-      + '成功后默认只回一句“已执行”，不等待、不截图；做了动作但画面有变化时，插件会在后台继续观察并注入变化瓦片。只有显式 observe:true 才附一张结果图片（备选模式单帧，连续模式过程网格）；图片直接随结果返回，不用再调 read_image。',
+      + '成功后默认回“已执行”，并附一张动作结束后的结果图（备选模式单帧，连续模式过程网格）；不需要图时传 observe:false。做了动作但画面有变化时，插件还会在后台继续观察并注入变化瓦片；图片直接随结果返回，不用再调 read_image。',
     parameters: {
       ...pointParams(),
       ref: { type: 'string', description: '最近一次 screen_controls 的控件编号，如 U1；按控件中心点击，和 x/y/imgX/imgY 只能选一种' },
@@ -761,7 +750,7 @@ export function createTools(ctx, config, hooks = {}) {
       button: { type: 'string', enum: ['left', 'right', 'middle'], description: '鼠标键，默认 left' },
       count: { type: 'number', description: '点击次数，默认 1；打开文件/文件夹用 2' },
       window: { type: 'string', description: '点击前先把该窗口切到前台（标题片段）' },
-      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图（备选模式给单帧，连续模式给帧网格）' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 true；传 false 才不附图（备选模式给单帧，连续模式给帧网格）' },
     },
     output: receiptOutput,
     timeoutMs: 60000,
@@ -796,7 +785,7 @@ export function createTools(ctx, config, hooks = {}) {
         // 先同步坐标基准：即使这次不附图，滚动后的画面也已经变了。
         await attachPreparationReceipt(exec, prepared, 'prepare', { attach: false })
         if (!prepared.found || prepared.error) {
-          const failureImage = args.observe === true && prepared.frame && prepared.startFrame && framesChanged(prepared.startFrame, prepared.frame)
+          const failureImage = args.observe !== false && prepared.frame
             ? await attachPreparationReceipt(exec, prepared, 'prepare', { attach: true })
             : null
           const text = `${prepared.error ?? '没有找到目标'}，未点击`
@@ -831,14 +820,14 @@ export function createTools(ctx, config, hooks = {}) {
     name: 'screen_prepare',
     description: '低风险准备：按可见文字找到目标；目标不在当前画面时，可以平滑滚动把它露出来，再把鼠标沿平滑轨迹移过去。'
       + '只滚动和移鼠标，不点击、不输入。适合模型已经决定要操作某个目标、但目标还没露出来时；找到后返回结果，点击仍由模型另一次调用决定。'
-      + '先查 UI Automation 控件，找不到再用 OCR；返回内容会说明目标来自控件还是 OCR。',
+      + '先查 UI Automation 控件，找不到再用 OCR；返回内容会说明目标来自控件还是 OCR。成功后默认附动作结束后的结果图；传 observe:false 可关闭。',
     parameters: {
       target: targetParam('要找到并摆好的目标，按可见文字或控件名匹配'),
       direction: { type: 'string', enum: ['down', 'up'], description: '目标不在当前画面时往哪个方向滚，默认 down' },
       maxScrolls: { type: 'number', description: '最多滚动查找几次，默认 4，范围 0–10' },
       move: { type: 'boolean', description: '找到后是否把鼠标移过去，默认 true' },
       hoverMs: { type: 'number', description: '鼠标移到目标后停留多久，默认 120 毫秒' },
-      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 true；传 false 才不附图' },
     },
     output: receiptOutput,
     timeoutMs: 90000,
@@ -878,10 +867,10 @@ export function createTools(ctx, config, hooks = {}) {
 
   const moveTool = defineTool({
     name: 'screen_move',
-    description: '沿平滑、略带弧度的轨迹移动鼠标到指定位置（不点击），到位后稍停再继续；成功后只回“已执行”，默认不附图，显式 observe:true 才附一张结果图。坐标二选一：x/y 或 imgX/imgY。',
+    description: '沿平滑、略带弧度的轨迹移动鼠标到指定位置（不点击），到位后稍停再继续；成功后回“已执行”，默认附一张动作结束后的结果图；不需要时传 observe:false。坐标二选一：x/y 或 imgX/imgY。',
     parameters: {
       ...pointParams(),
-      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 true；传 false 才不附图' },
     },
     output: receiptOutput,
     timeoutMs: 30000,
@@ -898,13 +887,13 @@ export function createTools(ctx, config, hooks = {}) {
 
   const dragTool = defineTool({
     name: 'screen_drag',
-    description: '从 from 拖到 to（from/to 各给 x/y 或 imgX/imgY），成功后只回“已执行”；默认不附图，显式 observe:true 才附一张结果图。',
+    description: '从 from 拖到 to（from/to 各给 x/y 或 imgX/imgY），成功后回“已执行”；默认附一张动作结束后的结果图，不需要时传 observe:false。',
     parameters: {
       fromX: { type: 'number' }, fromY: { type: 'number' }, fromImgX: { type: 'number' }, fromImgY: { type: 'number' },
       toX: { type: 'number' }, toY: { type: 'number' }, toImgX: { type: 'number' }, toImgY: { type: 'number' },
       button: { type: 'string', enum: ['left', 'right', 'middle'], description: '默认 left' },
       durationMs: { type: 'number', description: '拖动时长毫秒，默认 400' },
-      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 true；传 false 才不附图' },
     },
     output: receiptOutput,
     timeoutMs: 60000,
@@ -923,12 +912,12 @@ export function createTools(ctx, config, hooks = {}) {
 
   const scrollTool = defineTool({
     name: 'screen_scroll',
-    description: '在指定位置平滑滚动滚轮（x/y 或 imgX/imgY；deltaY 正数向下，120 一格）；先把鼠标平滑移到位置，再分次加减速滚动。成功后只回“已执行”；默认不附图，显式 observe:true 才附一张结果图。',
+    description: '在指定位置平滑滚动滚轮（x/y 或 imgX/imgY；deltaY 正数向下，120 一格）；先把鼠标平滑移到位置，再分次加减速滚动。成功后回“已执行”；默认附一张动作结束后的结果图，不需要时传 observe:false。',
     parameters: {
       ...pointParams(),
       deltaY: { type: 'number', description: '纵向滚动量，正数向下，120 为一格' },
       deltaX: { type: 'number', description: '横向滚动量' },
-      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 true；传 false 才不附图' },
     },
     output: receiptOutput,
     timeoutMs: 30000,
@@ -945,11 +934,11 @@ export function createTools(ctx, config, hooks = {}) {
 
   const typeTool = defineTool({
     name: 'screen_type',
-    description: '输入文本（Unicode 注入，中文直接进，不依赖输入法）。先点目标输入框让它聚焦，再调这个；打字发给的是当前前台窗口。成功后只回“已执行”；默认不附图，显式 observe:true 才附一张结果图。',
+    description: '输入文本（Unicode 注入，中文直接进，不依赖输入法）。先点目标输入框让它聚焦，再调这个；打字发给的是当前前台窗口。成功后回“已执行”；默认附一张动作结束后的结果图，不需要时传 observe:false。',
     parameters: {
       text: { type: 'string', required: true, description: '要输入的文本' },
       perCharDelayMs: { type: 'number', description: '逐字间隔毫秒，默认 0' },
-      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 true；传 false 才不附图' },
     },
     output: receiptOutput,
     timeoutMs: 120000,
@@ -965,11 +954,11 @@ export function createTools(ctx, config, hooks = {}) {
 
   const keyTool = defineTool({
     name: 'screen_key',
-    description: '按一个键（如 enter/tab/esc/f5/ctrl）。按键发给当前前台窗口，先确认目标窗口在前台。成功后只回“已执行”；默认不附图，显式 observe:true 才附一张结果图。',
+    description: '按一个键（如 enter/tab/esc/f5/ctrl）。按键发给当前前台窗口，先确认目标窗口在前台。成功后回“已执行”；默认附一张动作结束后的结果图，不需要时传 observe:false。',
     parameters: {
       key: { type: 'string', required: true, description: '键名' },
       count: { type: 'number', description: '按几次，默认 1' },
-      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 true；传 false 才不附图' },
     },
     output: receiptOutput,
     timeoutMs: 30000,
@@ -985,10 +974,10 @@ export function createTools(ctx, config, hooks = {}) {
 
   const hotkeyTool = defineTool({
     name: 'screen_hotkey',
-    description: '按组合键，如 ["ctrl","s"]。组合键发给当前前台窗口，先确认目标窗口在前台。成功后只回“已执行”；默认不附图，显式 observe:true 才附一张结果图。',
+    description: '按组合键，如 ["ctrl","s"]。组合键发给当前前台窗口，先确认目标窗口在前台。成功后回“已执行”；默认附一张动作结束后的结果图，不需要时传 observe:false。',
     parameters: {
       keys: { type: 'array', items: { type: 'string' }, required: true, description: '键名数组，按顺序按下' },
-      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 true；传 false 才不附图' },
     },
     output: receiptOutput,
     timeoutMs: 30000,
@@ -1006,12 +995,12 @@ export function createTools(ctx, config, hooks = {}) {
     name: 'screen_sequence',
     description: '一次调用按顺序执行多步（最多 24 步），步间不截图。步骤动作：click/drag/scroll/move/type/press/hotkey/wait。'
       + '步内 click 要双击就写 count:2；steps 里的 type 需要先有聚焦的输入框（前面加一步 click 输入框）。'
-      + '跑完默认只回结果文字，不截图、不等画面；画面有变化时由后台观察注入变化瓦片。只有显式 observe:true 才附结果图片。'
+      + '跑完默认附动作结束后的结果图；画面有变化时也由后台观察注入变化瓦片；不需要图时传 observe:false。'
       + '任一步失败即停，报出第几步失败和原因。',
     parameters: {
       steps: { type: 'array', required: true, description: '步骤数组，详见 schema' },
       stepDelayMs: { type: 'number', description: '步间等待毫秒，默认 30' },
-      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 true；传 false 才不附图' },
     },
     output: receiptOutput,
     timeoutMs: 120000,
@@ -1264,10 +1253,10 @@ export function createTools(ctx, config, hooks = {}) {
   const playbookApplyTool = defineTool({
     name: 'whale_playbook_apply',
     description: '只执行一条 playbook 的 prep 低风险准备动作：按文字找目标、滚动露出目标、平滑移动鼠标，或按方向滚动；不点击、不输入、不按键。'
-      + '必须先用 action whale_playbook_get 读过，并确认当前窗口/页面符合 when；prep 只负责准备，真正点哪里仍由模型决定。成功后只回简短结果，默认不附图，显式 observe:true 才附图。',
+      + '必须先用 action whale_playbook_get 读过，并确认当前窗口/页面符合 when；prep 只负责准备，真正点哪里仍由模型决定。成功后回简短结果，默认附动作后的结果图；不需要时传 observe:false。',
     parameters: {
       name: { type: 'string', required: true, description: 'playbook 名称，如 save-image' },
-      observe: { type: 'boolean', description: '是否附结果图片，默认 false；传 true 才附图' },
+      observe: { type: 'boolean', description: '是否附结果图片，默认 true；传 false 才不附图' },
     },
     output: receiptOutput,
     timeoutMs: 120000,
@@ -1339,7 +1328,7 @@ export function createTools(ctx, config, hooks = {}) {
     'screen_click', 'screen_move', 'screen_drag', 'screen_scroll',
     'screen_type', 'screen_key', 'screen_hotkey',
   ])
-  const LOOKAHEAD_DESCRIPTION_SUFFIX = ' 可选 purpose（这一步要做什么）和 expect（动作成功后的验收条件）。提供 expect 后，插件会验证当前动作，并在这期间后台预测、自动执行低风险下一步；不要自己再写下一步。'
+  const LOOKAHEAD_DESCRIPTION_SUFFIX = ' 可选 purpose（这一步要做什么）和 expect（动作成功后的验收条件）。提供 expect 后，插件会验证当前动作，并在这期间后台预测、自动执行低风险下一步；不要自己再写下一步。回执带图时，那张图就是动作后的结果画面，可直接判断，不要仅为确认再截屏。'
   const LOOKAHEAD_EXPECT_PARAM = {
     type: 'object',
     additionalProperties: true,
@@ -1579,7 +1568,7 @@ export function createTools(ctx, config, hooks = {}) {
               // Preserve the original receipt behavior for slow repaints: a
               // short second look before deciding that nothing changed.
               if (action.origin !== 'predicted' && afterFrame && beforeFrame && !framesChanged(beforeFrame, afterFrame)) {
-                await sleep(800)
+                await sleep(250)
                 const retry = tryGrabFrameRgb()
                 if (retry) afterFrame = retry
               }
