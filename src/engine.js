@@ -55,8 +55,8 @@ export const INTENT_META = {
 
 const TOOL_DESCRIPTION = [
   'dsh-whale-eye 执行引擎的唯一入口。用 action 选择高层意图，args 是该意图的参数对象；也可以把参数直接平铺在调用里（兼容，推荐用 args）。',
-  '看：observe（截图；controls:true 附控件，tileIds:["r2c2"] 放大局部）',
-  '操作：click（可按 target:{text}/ref/坐标；插件负责找目标、滚到可见、移鼠标、点击、回执）、type（text 必填，可给 target/ref/坐标先聚焦）、key（keys 数组，单键或组合键）、scroll、drag',
+  '看：observe（截图；controls:true 附前台控件，desktopIcons:true 按准确显示名称+图标本体坐标列桌面图标，tileIds:["r2c2"] 放大局部）',
+  '操作：click（可按 target:{text}/ref/坐标/desktopIcon:"微信"；桌面图标由系统枚举名称和本体中心，必要时切到桌面后默认双击，只在本次回执同步等 250ms，读到控件就返回，超时绝不后台补发；其余场景由插件找目标、滚到可见、移鼠标、点击、回执）、type（text 必填，可给 target/ref/坐标先聚焦）、key（keys 数组，单键或组合键）、scroll、drag',
   '流程：stream（op: start/stop/frames/mode）、playbook（op: list/get/save/note/delete/apply）',
   '高级：advanced（应急调用底层 screen_* 动作；正常桌面任务优先用上面的高层意图）',
   'help：查看完整参数；例如 whale({action:"help", args:{name:"click"}})',
@@ -97,6 +97,8 @@ function firstNonEmptyLine(text) {
 }
 
 function operationReceipt(label, result, expect) {
+  // 桌面按名打开的同步回执本身就是“已点击/未点击 + 250ms 内窗口控件或明确未就绪”，不能再压成一行“已执行”。
+  if (label === 'click' && result && typeof result === 'object' && result.desktopReceipt === true) return asResult(result)
   const base = asResult(result)
   const lines = base.text.split('\n')
   const firstVerified = base.text.includes('[验收] expect 通过')
@@ -196,7 +198,7 @@ export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
   }
 
   function buildClickArgs(args) {
-    const out = pick(args, ['x', 'y', 'imgX', 'imgY', 'ref', 'button', 'count', 'window', 'observe', 'purpose', 'expect'])
+    const out = pick(args, ['x', 'y', 'imgX', 'imgY', 'ref', 'desktopIcon', 'button', 'count', 'window', 'observe', 'purpose', 'expect'])
     if (args.target !== undefined) {
       out.target = args.target
       const prepare = targetPrepare(args)
@@ -212,9 +214,10 @@ export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
   const intents = [
     {
       name: 'observe',
-      description: '看当前屏幕。默认截主屏并返回图片和坐标映射；controls=true 时同时附前台窗口的 UIA 控件列表；tileIds 给一块或相邻几块时改取原生分辨率瓦片；ocr=true 时对 ocrRegion 做 OCR（不能和 tileIds 同时用）。用坐标操作前先看。',
+      description: '看当前屏幕。默认截主屏并返回图片和坐标映射；controls=true 时同时附前台窗口的 UIA 控件列表（带 U 编号）；desktopIcons=true 时同时附 Windows 桌面图标的准确显示名称、本体矩形与中心（截图仍会返回），不依赖截图/OCR 猜名称，可以拿结果里的 desktopIcon 名称给 click 按名打开；tileIds 给一块或相邻几块时改取原生分辨率瓦片；ocr=true 时对 ocrRegion 做 OCR（不能和 tileIds 同时用）。用坐标操作前先看。',
       parameters: {
         controls: { type: 'boolean', description: '同时附上前台窗口的 UIA 控件列表（带 U 编号）' },
+        desktopIcons: { type: 'boolean', description: '同时附上 Windows 桌面图标的准确显示名称、图标本体矩形和中心点；用名称选择 click({desktopIcon:"…"})，不要拿 D 编号当控件 U 编号' },
         tileIds: { type: 'array', items: { type: 'string' }, description: '瓦片 ID 数组，如 ["r2c2"]；空数组或省略为整屏' },
         maxDim: { type: 'number', description: '瓦片长边上限，默认 1400，范围 512–2048' },
         force: { type: 'boolean', description: '画面没变也强制重新截图' },
@@ -241,18 +244,24 @@ export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
           ? await invoke('screen_tile', { ids: args.tileIds, ...pick(args, ['maxDim']) }, exec)
           : await invoke('screen_shot', pick(args, ['force', 'ocr', 'ocrRegion', 'maxOcrLines']), exec)
         const base = asResult(main)
-        if (args.controls !== true) return main
-        const controls = asResult(await invoke('screen_controls', {}, exec))
-        return {
-          ...base,
-          text: `${base.text}\n\n--- 前台控件 ---\n${controls.text}`,
+        if (args.controls !== true && args.desktopIcons !== true) return main
+        const sections = [base.text]
+        if (args.controls === true) {
+          const controls = asResult(await invoke('screen_controls', {}, exec))
+          sections.push(`--- 前台控件 ---\n${controls.text}`)
         }
+        if (args.desktopIcons === true) {
+          const desktopIcons = asResult(await invoke('screen_controls', { desktopIcons: true }, exec))
+          sections.push(`--- 桌面图标 ---\n${desktopIcons.text}`)
+        }
+        return { ...base, text: sections.join('\n\n') }
       },
     },
     {
       name: 'click',
-      description: '点击。target 按可见文字找目标，默认找不到会滚动查找；ref 点最近一次 observe 返回的控件中心；也可以给截图/屏幕坐标。插件内部负责滚动露出、移动鼠标和点击；成功后回“已执行”，默认附动作结束后的结果图；画面有变化时由动作后的主动观察立刻唤醒下一步并送入变化瓦片；不需要图时传 observe:false。target、ref 和坐标只能选一种。',
+      description: '点击。target 按可见文字找目标，默认找不到会滚动查找；ref 点最近一次 observe 返回的控件中心；desktopIcon 按 Windows 桌面图标的准确显示名称打开（插件枚举名称和图标本体中心，必要时切到桌面；默认双击，单击用 count:1）。只有 desktopIcon 走同步快速回执：本次调用最多在点击后等 250ms，读到目标窗口的控件前缀就一起返回，超时明确报未就绪，不后台补发控件也不启动主动变化观察；不要因为收到未就绪而立即重复双击，需要时用 observe({controls:true}) 重新读取。其他目标也可给截图/屏幕坐标。插件内部负责滚动露出、移动鼠标和点击；成功后回“已执行”，默认附动作结束后的结果图；画面有变化时由动作后的主动观察立刻唤醒下一步并送入变化瓦片；不需要图时传 observe:false。target、ref、desktopIcon 和坐标只能选一种。',
       parameters: {
+        desktopIcon: { type: 'string', description: 'Windows 桌面图标的准确显示名称，如 "微信"；由系统枚举名称与图标本体中心。默认双击打开；点击后只同步等 250ms，读到控件随本次结果返回，否则不后台补发。与 target/ref/坐标/window 互斥' },
         ...TARGET_FIELDS,
         ...CLICK_OPTIONS,
         ...TARGET_OPTIONS,

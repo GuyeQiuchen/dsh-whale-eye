@@ -4,13 +4,23 @@ import { grabScreen, grabScreenNative, grabFrameRgb, saveFramePng, pickCaptureSi
 import { describeMapping } from './mapping.js'
 import { imageToScreen } from './mapping.js'
 import { clickAt, moveTo, dragFromTo, scrollAt, typeString, pressKeyName, hotkeyCombo } from './input.js'
-import { windowHandleByTitle, focusWindow, screenMetrics, foregroundWindow } from './win32.js'
+import { windowHandleByTitle, focusWindow, screenMetrics, foregroundWindow, listWindows } from './win32.js'
+import { performance } from 'node:perf_hooks'
+import {
+  DesktopWorker,
+  DESKTOP_LAUNCH_WAIT_MS,
+  isDesktopWindow,
+  formatDesktopIcons,
+  findDesktopIcon,
+  findLaunchCandidate,
+  controlsWithinDeadline,
+} from './desktop.js'
 import { runSequence } from './seq.js'
 import { startStream, stopStream, streamStatus, latestFrames, latestFramesRaw } from './stream.js'
 import { composeGrid } from './grid.js'
 import { cropRgb, fitRgb } from './png.js'
 import { buildTileGrid, selectTiles, formatTileIndex, makeCropMapping, changedTilesBetween } from './tiles.js'
-import { startActiveObserver, createChangeMessage, deliverChangeMessage } from './active-observe.js'
+import { startActiveObserver, createChangeMessage, createPendingChangeSender } from './active-observe.js'
 import { createPlaybookStore, renderPlaybookHint } from './playbooks.js'
 import { pickProcessFrames } from './process-frames.js'
 import { getMode, setMode, listModes } from './mode.js'
@@ -251,11 +261,12 @@ export function createTools(ctx, config, hooks = {}) {
 
   function stopActiveObservation(agent) {
     if (!agent) return
-    const observer = activeObservers.get(agent)
-    if (observer) {
-      observer.stop()
-      activeObservers.delete(agent)
-    }
+    const observation = activeObservers.get(agent)
+    if (!observation) return
+    activeObservers.delete(agent)
+    observation.observer.stop()
+    // 新观察开始后，上一轮还在收件箱里、尚未送入模型的变化通知直接撤回。
+    observation.changes.withdraw()
   }
 
   /**
@@ -269,15 +280,17 @@ export function createTools(ctx, config, hooks = {}) {
     const durationMs = Math.min(totalMs, totalMs - elapsedMs)
     if (!agent || (typeof agent.steer !== 'function' && typeof agent.inject !== 'function') || !baseline || durationMs <= 0) return
     stopActiveObservation(agent)
-    let pendingId = null
+    const changes = createPendingChangeSender(agent)
+    const observation = { observer: null, changes }
+    const isCurrentObservation = () => activeObservers.get(agent) === observation
 
     const observer = startActiveObserver({
       baseline,
       durationMs,
-      pollMs: Math.max(100, Number(config.activeObservePollMs ?? 500) || 500),
+      pollMs: Math.max(100, Number(config.activeObservePollMs ?? 250) || 250),
       capture: () => tryGrabFrameRgb(),
       onChange: async ({ previous, frame, elapsedMs }) => {
-        if (exec.signal?.aborted) return
+        if (exec.signal?.aborted || !isCurrentObservation()) return
         const grid = buildTileGrid(frame.screenW, frame.screenH)
         const change = changedTilesBetween(previous, frame, grid)
         if (!change) return
@@ -297,6 +310,9 @@ export function createTools(ctx, config, hooks = {}) {
         }
 
         const image = await attachPng(exec, shot.saved.path, 'screen-change')
+        // 截图期间如果已经开始了新一轮观察，这张旧图不再进入模型输入。
+        // 这里只看是否被新观察替换；自然到时的观察窗仍允许已抓到的变化完成投递。
+        if (exec.signal?.aborted || !isCurrentObservation()) return
         const text = [
           `[dsh-whale-eye 主动变化注入] 动作 ${actionName} 后约 ${(elapsedMs / 1000).toFixed(1)}s 检测到屏幕变化。`,
           `${label}${shot.fitted?.scale > 1 ? `，图 ${shot.fitted.image.width}x${shot.fitted.image.height}（原生裁剪放大 ${shot.fitted.scale.toFixed(2)}x）` : ''}。`,
@@ -308,17 +324,16 @@ export function createTools(ctx, config, hooks = {}) {
 
         // 同一观察窗口里，如果上一条注入还没被模型领走，就替换成最新画面，避免堆一串旧图。
         try {
-          if (pendingId) agent.inbox?.remove?.(pendingId)
-          const delivery = deliverChangeMessage(agent, message)
+          const delivery = changes.send(message)
           if (delivery === null) throw new Error('当前 agent 不支持 steer/inject')
           if (delivery === 'inject') ctx.logger?.warn?.('[dsh-whale-eye] 当前宿主没有 agent.steer，变化通知只能等下一步，未能主动唤醒')
-          pendingId = message.id
         } catch (error) {
           ctx.logger?.warn?.(`[dsh-whale-eye] 主动变化注入失败: ${error?.message ?? error}`)
         }
       },
     })
-    activeObservers.set(agent, observer)
+    observation.observer = observer
+    activeObservers.set(agent, observation)
   }
 
   /** 文本回执模式：用动作前画面作为变化观察基线，让动作后的第一次画面变化就能被瓦片注入捕获。 */
@@ -538,15 +553,18 @@ export function createTools(ctx, config, hooks = {}) {
     name: 'screen_controls',
     description: '读取当前前台窗口的 UI Automation 控件快照（只读，不改焦点），是操作的补充。截图看不清按钮文字、分不清相邻控件、或不确定焦点在哪个输入框时，用它补充语义；截图仍是主路径，不替代 screen_shot。'
       + '返回窗口标题、控件名和类型、屏幕物理像素矩形，以及是否可用/聚焦；每行带 U 编号，可以拿给 screen_click 的 ref 直接点击控件中心。每次都是新快照，不保留旧控件 ID；前台窗口切走就会读到另一个窗口。'
-      + '自绘界面、游戏或未暴露无障碍的窗口可能读不到，这时继续用截图。',
+      + '自绘界面、游戏或未暴露无障碍的窗口可能读不到，这时继续用截图。'
+      + '只读枚举桌面图标时传 desktopIcons:true：返回系统里的准确显示名称、屏幕物理像素矩形和图标本体中心（D1、D2…只在该次结果内有效），不依赖 OCR 或截图猜名称，不改焦点；此时忽略前台控件参数。',
     parameters: {
       maxElements: { type: 'number', description: '最多返回多少条控件，默认 300，范围 1–300' },
       maxDepth: { type: 'number', description: 'UI Automation 树最大深度，默认 20，范围 0–20（0 只看直接子控件）' },
+      desktopIcons: { type: 'boolean', description: '只读枚举桌面图标：名称、图标本体矩形和中心点；不截屏、不切焦点，也不读前台控件' },
     },
     output: text,
     timeoutMs: 15000,
     isConcurrencySafe: () => true,
     async execute(args, exec) {
+      if (args.desktopIcons === true) return (await listDesktopIconsResult()).text
       const payload = await readForegroundControls(args)
       rememberControlRefs(exec, payload.ok ? buildControlRefs(payload.controls) : new Map(), payload.ok ? payload.window?.title : null)
       return formatForegroundControls(payload)
@@ -726,10 +744,102 @@ export function createTools(ctx, config, hooks = {}) {
     }
   }
 
+  async function listDesktopIconsResult() {
+    let worker = null
+    try {
+      worker = await DesktopWorker.start()
+      const icons = await worker.listIcons()
+      return { ok: true, icons, text: formatDesktopIcons(icons) }
+    } catch (error) {
+      return { ok: false, error: error?.message || String(error), text: `桌面图标枚举失败：${error?.message || error}。未提供猜测坐标，也未点击` }
+    } finally {
+      worker?.dispose()
+    }
+  }
+
+  /**
+   * 在现有 click 里的按名打开，不新增工具。
+   * 固定只等 250ms：要么随本次结果带回窗口与控件前缀，要么只报未就绪；不创建后台等待器，不 steer 补发。
+   */
+  async function clickDesktopIcon(args, exec) {
+    const name = String(args.desktopIcon ?? '').trim()
+    if (!name) return { desktopReceipt: true, text: '未点击：desktopIcon 需要非空的桌面图标显示名称' }
+    if (args.button !== undefined && args.button !== 'left') return { desktopReceipt: true, text: '未点击：desktopIcon 只用左键打开；右键菜单请改用坐标点击' }
+    const count = args.count === undefined ? 2 : args.count
+    if (count !== 1 && count !== 2) return { desktopReceipt: true, text: '未点击：desktopIcon 的 count 只能是 1（选中）或 2（打开，默认 2）' }
+    let worker = null
+    let clicked = false
+    try {
+      worker = await DesktopWorker.start()
+      let icons = await worker.listIcons()
+      let found = findDesktopIcon(icons, name)
+      if (!found.ok) return { desktopReceipt: true, text: `未点击：${found.error}` }
+
+      // 桌面即将切到前台，旧控件编号和旧截图基准都不再可信；旧变化观察也不应与这次快速回执混在一起。
+      stopActiveObservation(exec?.agent)
+      rememberControlRefs(exec, new Map(), null)
+      last = null
+      if (!isDesktopWindow(foregroundWindow())) {
+        hotkeyCombo(['win', 'd'])
+        const settleStarted = performance.now()
+        while (performance.now() - settleStarted < 900) {
+          await sleep(20)
+          if (isDesktopWindow(foregroundWindow())) break
+        }
+      }
+      const desktop = foregroundWindow()
+      if (!isDesktopWindow(desktop)) {
+        return { desktopReceipt: true, text: `未点击：已枚举到桌面图标「${found.icon.name}」，但没能确认桌面在前台（当前是「${desktop?.title || desktop?.class || '未知'}」），不会把图标坐标当作可见目标硬点` }
+      }
+      // 桌面显示后再取一次，使用点击前这一刻的名称和图标本体矩形。
+      icons = await worker.listIcons()
+      found = findDesktopIcon(icons, name)
+      if (!found.ok) return { desktopReceipt: true, text: `未点击：${found.error}` }
+      const icon = found.icon
+      const before = { foregroundHandle: foregroundWindow()?.handle, windows: listWindows() }
+      // 这里是纯屏幕物理坐标，不走最近截图的 imgX/imgY 映射。
+      clickAt(null, { x: icon.centerX, y: icon.centerY }, { button: 'left', count })
+      clicked = true
+      // 双击本身可能包含按下、抬起和间隔；250ms 从这一组点击发完后才开始计。
+      const deadline = performance.now() + DESKTOP_LAUNCH_WAIT_MS
+      if (count === 1) {
+        return { desktopReceipt: true, text: `已选中桌面图标「${icon.name}」（单击，中心 ${icon.centerX}, ${icon.centerY}）。这是选中，不是打开；没有等待控件或启动后台观察` }
+      }
+
+      let candidate = null
+      while (performance.now() < deadline) {
+        candidate = findLaunchCandidate(before, foregroundWindow(), listWindows())
+        if (candidate) break
+        await sleep(10)
+      }
+      if (!candidate) {
+        return { desktopReceipt: true, text: `已点击桌面图标「${icon.name}」（双击），但 ${DESKTOP_LAUNCH_WAIT_MS}ms 内没有确认到新的目标窗口或控件。控件未就绪；不会后台补发或稍后注入，需要时请重新 observe({controls:true})` }
+      }
+
+      const snapshot = await controlsWithinDeadline({ worker, handle: candidate.handle, deadline, now: () => performance.now() })
+      if (!snapshot?.ok) {
+        return { desktopReceipt: true, text: `已点击桌面图标「${icon.name}」，${DESKTOP_LAUNCH_WAIT_MS}ms 内确认到窗口「${candidate.title || candidate.class || '未命名'}」，但控件树未在时限内就绪。不会后台补发或稍后注入，需要时请重新 observe({controls:true})` }
+      }
+      const payload = { ok: true, window: snapshot.window, controls: snapshot.controls, truncated: snapshot.truncated }
+      rememberControlRefs(exec, buildControlRefs(payload.controls), payload.window?.title)
+      const controlsText = formatForegroundControls(payload)
+      const status = payload.controls.length
+        ? `[快速回执] ${DESKTOP_LAUNCH_WAIT_MS}ms 内读取到窗口与 ${payload.controls.length} 条控件${payload.truncated ? '前缀（未列全）' : ''}`
+        : `[快速回执] ${DESKTOP_LAUNCH_WAIT_MS}ms 内确认到窗口，但此时没有读到可用控件`
+      return { desktopReceipt: true, text: `已点击桌面图标「${icon.name}」（双击）\n${status}。这是该时限内的同步快照，不会后台补充或稍后注入；若之后界面已变，请重新 observe({controls:true})\n${controlsText}` }
+    } catch (error) {
+      const message = error?.message || String(error)
+      return { desktopReceipt: true, text: clicked ? `已点击桌面图标「${name}」，但随后读取失败：${message}。不会后台补发；请重新 observe 确认当前窗口` : `未点击：桌面图标操作失败：${message}` }
+    } finally {
+      worker?.dispose()
+    }
+  }
+
   const clickTool = defineTool({
     name: 'screen_click',
     description: '点击屏幕上的一个位置。可先 screen_controls 拿到控件编号，再用 ref（如 U1）点击它的中心；也可以直接给坐标，x/y（屏幕物理像素）或 imgX/imgY（最近一张截图的像素，插件自动换算），ref 与坐标只能选一种。'
       + '也可以给 target（可见文字或控件名）让插件按文字定位；prepare.reveal 为 true 时目标不在视野内会先平滑滚动把它露出来，再平滑移动鼠标并点击。定位和平滑移动是准备动作，真正点击仍由这次调用决定。'
+      + '桌面图标可按显示名称操作：给 desktopIcon（如 "微信"）由插件枚举准确名称与图标本体中心，需要时切到桌面后默认双击；只在点击后同步等 250ms，读到目标窗口控件就随本次回执返回，超时只报未就绪，绝不排后台等待或稍后补发控件。desktopIcon 不能和 target/ref/坐标/window/prepare 同用，只支持左键，count 可用 1（只选中）或 2（默认打开）。'
       + '打开文件/文件夹/程序用双击（count=2），双击要落在图标主体（中心）上，点边缘或文字间隙可能不响应；'
       + '选中、切换、点按钮用单击（count=1）。'
       + '播放/提交/打开这类触发动作只点一次，点完先看反馈再决定要不要补；重复点击会误触"播放后才出现"的按钮（上一集/暂停/悬停控件）。'
@@ -739,6 +849,7 @@ export function createTools(ctx, config, hooks = {}) {
       ...pointParams(),
       ref: { type: 'string', description: '最近一次 screen_controls 的控件编号，如 U1；按控件中心点击，和 x/y/imgX/imgY 只能选一种' },
       target: targetParam('按可见文字点击目标；和 ref、x/y、imgX/imgY 只能选一种'),
+      desktopIcon: { type: 'string', description: '按 Windows 桌面图标的准确显示名称打开，例如 "微信"；插件负责枚举名称和图标本体中心，必要时先去桌面。默认双击，点击后只做一次 250ms 同步窗口：控件就绪则随本次结果返回，否则不后台补发。与 target/ref/坐标/window/prepare 互斥' },
       prepare: {
         type: 'object',
         additionalProperties: false,
@@ -759,6 +870,12 @@ export function createTools(ctx, config, hooks = {}) {
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       let startedAt = Date.now()
+      if (args.desktopIcon !== undefined) {
+        const conflicts = ['target', 'ref', 'x', 'y', 'imgX', 'imgY', 'window', 'prepare'].filter((key) => args[key] !== undefined)
+        if (conflicts.length) return { text: `desktopIcon 和 ${conflicts.join('/')} 只能选一种，未点击` }
+        if (args.expect !== undefined) return { text: 'desktopIcon 的快速回执不使用 expect，未点击；需要验收时请按返回的控件另做动作' }
+        return await clickDesktopIcon(args, exec)
+      }
       if (args.window) {
         const w = windowHandleByTitle(args.window)
         if (!w) return { text: `未找到窗口「${args.window}」，未点击` }

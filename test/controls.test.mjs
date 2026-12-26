@@ -37,7 +37,7 @@ test('前台控件格式化保留层级、矩形和状态', () => {
   assert.ok(out.includes('控件 2 个:'))
   assert.match(out, /^U1\. Button "保存"  \(x=10, y=20, w=30, h=40\)  禁用 聚焦$/m)
   assert.match(out, /^  U2\. Edit "文本区"  \(x=5, y=50, w=100, h=200\)$/m)
-  assert.ok(out.includes('U 编号可以给 screen_click 的 ref'))
+  assert.ok(out.includes('U 编号可以给 click 的 ref'))
 })
 
 test('控件编号能解析成 screen_click 的中心坐标', () => {
@@ -72,7 +72,7 @@ test('没有控件时提示退回截图', () => {
 test('读取失败时给出错误并保留截图路径', () => {
   const out = formatForegroundControls({ ok: false, error: '读取超时' })
   assert.ok(out.startsWith('读取前台控件失败：读取超时'))
-  assert.ok(out.includes('继续用 screen_shot'))
+  assert.ok(out.includes('继续用 observe 截图'))
 })
 
 test('控件名和标题里的空白与超长内容被压平', () => {

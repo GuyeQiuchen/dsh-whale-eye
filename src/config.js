@@ -7,7 +7,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   shotDir: '',
   observeDelayMs: 250,
   activeObserveMs: 10000,
-  activeObservePollMs: 500,
+  activeObservePollMs: 250,
   playbookDir: '',
   playbookReminder: true,
   asyncLookahead: true,

@@ -140,7 +140,7 @@ test('OCR 段包含编号和坐标，并说明它不读取控件', () => {
   assert.ok(text.includes('区域 imgX=100, imgY=40, width=300, height=120'))
   assert.ok(text.includes('放大 2x'))
   assert.ok(!text.includes('整屏'))
-  assert.ok(text.includes('screen_controls'))
+  assert.ok(text.includes('observe({controls:true})'))
   assert.ok(!text.includes('UIA 元素'))
 })
 

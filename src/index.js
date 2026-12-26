@@ -25,7 +25,7 @@ export const Config = hasHostRuntime
     shotDir: z.string().description('截图存哪里，默认系统临时目录下的 dsh-whale-eye/shots'),
     observeDelayMs: z.number().default(250).description('动作回执取结果图前等多久（毫秒，默认 250）；第一帧没看到变化时会再等 250 毫秒确认，默认回执总等待最多约 500 毫秒；也用于 expect 验收的稳定等待；传 observe:false 才跳过'),
     activeObserveMs: z.number().default(10000).description('动作后继续观察多少毫秒；发现变化立刻唤醒模型并注入变化瓦片/全屏图；默认 10000（开启）；设为 0 关闭'),
-    activeObservePollMs: z.number().default(500).description('主动观察的取帧间隔（毫秒）'),
+    activeObservePollMs: z.number().default(250).description('主动观察的取帧间隔（毫秒，默认 250）'),
     playbookDir: z.string().description('playbook 存哪里，默认 $DSH_HOME/whale-eye/playbooks（没有 DSH_HOME 时用 ~/.dsh/whale-eye/playbooks）'),
     playbookReminder: z.boolean().default(true).description('在 observe 和变化注入的结果里附带简短 playbook 提醒；不再按用户回合注入'),
     asyncLookahead: z.boolean().default(true).description('动作带有 expect 时，边执行边后台预测低风险下一步；预测会多花一次模型调用'),

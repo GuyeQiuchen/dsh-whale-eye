@@ -46,6 +46,30 @@ export function deliverChangeMessage(agent, message) {
   return null
 }
 
+/**
+ * 跟踪最近一条已送入收件箱的变化通知。同一观察窗口的新变化会替换旧通知；
+ * 新观察启动时调用 withdraw()，撤回还没被模型取走的旧通知（已被取走的不可能再撤回）。
+ */
+export function createPendingChangeSender(agent) {
+  let pendingId = null
+  return {
+    get pendingId() { return pendingId },
+    send(message) {
+      if (pendingId !== null) agent?.inbox?.remove?.(pendingId)
+      pendingId = null
+      const delivery = deliverChangeMessage(agent, message)
+      if (delivery !== null) pendingId = message.id
+      return delivery
+    },
+    withdraw() {
+      if (pendingId === null) return false
+      const removed = agent?.inbox?.remove?.(pendingId) === true
+      pendingId = null
+      return removed
+    },
+  }
+}
+
 /** 新一轮用户消息开始时的提醒消息；使用 snapshot source，不冒充用户本人输入。 */
 export function createReminderMessage(text) {
   return {
@@ -60,7 +84,7 @@ export function createReminderMessage(text) {
  * @param {object} options
  * @param {object} options.baseline 动作回执对应的画面
  * @param {number} options.durationMs 观察窗口，默认 10000
- * @param {number} [options.pollMs] 轮询间隔，默认 500
+ * @param {number} [options.pollMs] 轮询间隔，默认 250
  * @param {() => object|null} options.capture 取当前画面
  * @param {(event: {previous: object, frame: object, elapsedMs: number, index: number, remainingMs: number}) => Promise<void>|void} options.onChange
  * @returns {{stop: () => void}}
@@ -68,7 +92,7 @@ export function createReminderMessage(text) {
 export function startActiveObserver({
   baseline,
   durationMs = 10000,
-  pollMs = 500,
+  pollMs = 250,
   capture,
   onChange,
   now = Date.now,
@@ -118,11 +142,11 @@ export function startActiveObserver({
         })
       } catch { /* 注入失败不终止观察 */ }
     }
-    if (!stopped) timer = setTimer(tick, Math.max(50, Number(pollMs) || 500))
+    if (!stopped) timer = setTimer(tick, Math.max(50, Number(pollMs) || 250))
   }
 
   active.add(stopWrapped)
-  timer = setTimer(tick, Math.max(50, Number(pollMs) || 500))
+  timer = setTimer(tick, Math.max(50, Number(pollMs) || 250))
   stopTimer = setTimer(stop, windowMs)
   return { stop: stopWrapped }
 }
