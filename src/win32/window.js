@@ -75,6 +75,25 @@ export function listWindows() {
   return collected
 }
 
+/** Executable path for a PID, or '' when Windows refuses access (protected/elevated process). */
+export function processImageByPid(pid) {
+  const id = Number(pid)
+  if (!Number.isInteger(id) || id <= 0) return ''
+  const handle = OpenProcess(0x1000, 0, id) // PROCESS_QUERY_LIMITED_INFORMATION
+  if (!handle) return ''
+  try {
+    const buf = Buffer.alloc(65536)
+    const size = Buffer.alloc(4)
+    size.writeUInt32LE(buf.length / 2)
+    if (!QueryFullProcessImageNameW(handle, 0, buf, size)) return ''
+    return buf.toString('utf16le', 0, Math.min(size.readUInt32LE(0), buf.length / 2) * 2)
+  } catch {
+    return ''
+  } finally {
+    try { CloseHandle(handle) } catch { /* already closed by the OS */ }
+  }
+}
+
 export function foregroundWindow() {
   ensureDpi()
   const hwnd = GetForegroundWindow()

@@ -83,11 +83,13 @@ export function isShellSurface(win) {
 export function findLaunchCandidate(before, foreground, windows) {
   const oldHandles = new Set((before.windows || []).map((win) => String(win.handle)))
   const accept = (win) => win && !win.minimized && !isShellSurface(win) && (win.title || win.class)
-  if (accept(foreground) && String(foreground.handle) !== String(before.foregroundHandle) && !oldHandles.has(String(foreground.handle))) {
+  // 只有前台真的换了才叫“激活”。原本就留在前台的旧窗口不能冒充启动结果。
+  const foregroundChanged = accept(foreground) && String(foreground.handle) !== String(before.foregroundHandle)
+  if (foregroundChanged && !oldHandles.has(String(foreground.handle))) {
     return { kind: 'foreground', ...foreground }
   }
-  // 目标可能本来就在运行：优先接受未最小化、并且现在真正成为前台的已有窗口。
-  if (accept(foreground)) return { kind: 'activated', ...foreground }
+  // 目标可能本来就在运行：接受未最小化、并且现在真正成为前台的已有窗口。
+  if (foregroundChanged) return { kind: 'activated', ...foreground }
   const fresh = (windows || []).find((win) => accept(win) && !oldHandles.has(String(win.handle)))
   return fresh ? { kind: 'new-window', ...fresh } : null
 }

@@ -1,7 +1,7 @@
 {
   "name": "dsh-whale-eye",
-  "version": "0.7.2-OA",
-  "description": "Projectable, continuous screen eyes and hands for DeepSeek Harness: a single whale tool with high-level intents that compose target finding, scrolling, mouse movement, actions and receipts inside the plugin; 720p screenshots, native-resolution tiles, optional changed-tile injection, a persistent playbook skill with low-risk prep actions, human-like mouse and scroll motion, exact pixel-to-screen mapping, UI Automation controls, Windows OCR, precise actions, and 5fps continuous capture.",
+  "version": "0.7.2-OB",
+  "description": "Projectable, continuous screen eyes and hands for DeepSeek Harness: a single whale tool with high-level intents that compose target finding, scrolling, mouse movement, actions and receipts inside the plugin; app lifecycle control (list/open/focus/close) through Windows APIs, desktop-icon name and rectangle enumeration, 720p screenshots, native-resolution tiles, optional changed-tile injection, a persistent playbook skill with low-risk prep actions and a one-time turn-end maintenance reminder, human-like mouse and scroll motion, exact pixel-to-screen mapping, UI Automation controls, Windows OCR, precise actions, and 5fps continuous capture.",
   "type": "module",
   "main": "src/index.js",
   "exports": {

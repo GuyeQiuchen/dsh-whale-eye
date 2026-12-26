@@ -123,6 +123,24 @@ whale({ action: "click", args: { desktopIcon: "微信" } })
 - 到点只返回“未就绪”或“未确认到目标窗口”，随后立即关闭本次短命 PowerShell 助手。没有后台等待器、没有稍后 `steer` 注入，也不保留过期控件；需要时显式再调 `observe({controls:true})`，读的是那时的新界面。这次动作会清掉旧 `U` 编号、旧截图基准和旧变化观察，避免拿旧窗口的坐标继续点。
 - 冷启动应用常常在 250ms 内只露出窗口、还没暴露控件；这是有意接受的上限，不把过期树为了等全而带进后续步骤。只选中图标时直接返回选中结果，不等待控件。
 
+### 应用级动作：直接启动、切前台和关闭
+
+应用本身的生命周期走 Windows 接口，不靠桌面图标、OCR 或任务管理器；仍然只有 `whale` 一个工具，用 `action:"app"`：
+
+```js
+whale({ action: "app", args: { op: "list" } })
+whale({ action: "app", args: { op: "open", name: "QQ音乐" } })
+whale({ action: "app", args: { op: "focus", pid: 1234 } })
+whale({ action: "app", args: { op: "close", name: "记事本" } })
+whale({ action: "app", args: { op: "close", pid: 1234, force: true } })
+```
+
+- `list` 只读列出当前可见的顶层应用窗口，带 PID、进程名和标题，供后续用精确 PID 或名称选择；不会把任务栏、桌面等 Shell 表面当成应用窗口。
+- `open` 的 `name` 可以是 Windows 开始菜单登记的显示名（如 `QQ音乐`、`字符映射表`）、PATH 中的可执行文件名（如 `notepad.exe`），或现有文件路径。插件调正常 Windows 外壳入口启动，不用任务管理器，也不抓屏找图标。启动请求发出后只同步等 **250ms** 确认确实有前台切换或新窗口出现；没等到就明确报未就绪，不保留后台等待器，也不稍后补发。
+- `focus` / `close` 用 `name` 匹配窗口标题或进程名的一部分（不区分大小写），也可以给精确 `pid`；两者同时给出时都要匹配。多个窗口同样匹配就返回候选，不擅自选第一个。`focus` 会恢复最小化窗口并验证是否真的成为前台，失败时报告实际前台。
+- `close` 默认只向唯一目标窗口发送正常关闭请求，最多等 **800ms**；窗口仍在通常表示正在问是否保存或应用未响应，不会自动升级成强杀。`force:true` 才强制结束匹配到的唯一进程，不等待保存确认，也不会关闭当前 DSH 宿主进程。正常关掉一个窗口也不代表进程已经退出，它可能还有别的窗口或留在托盘。
+- 会改变窗口状态的 `app` 动作先作废旧控件编号、旧截图映射，并撤回尚未投递的瓦片。默认像其他动作一样在完成后取一张结果图、更新截图基准；`observe:false` 才只回文字。`open` 的“250ms 内未确认”是启动确认状态，回执图仍是之后取图时的实际屏幕，两者不能混为一谈。
+
 ### 唯一工具：`whale`
 
 模型只看到 `whale` 一个工具。用 `action` 选择高层意图，参数放在 `args`；参数直接平铺也兼容。
@@ -142,14 +160,15 @@ whale({ action: "observe", args: { tileIds: ["r2c2"] } })
 | `key` | 发送按键：单键 `keys:["enter"]`，组合键 `keys:["ctrl","s"]` |
 | `scroll` | 平滑滚动：`deltaY` 正数向下，120 为一格 |
 | `drag` | 从起点拖到终点，支持屏幕坐标或截图坐标 |
+| `app` | 应用级动作：`list` 查可见窗口，`open` 按登记名/可执行名/路径启动，`focus` 切前台，`close` 正常关闭窗口（`force:true` 才强制结束进程） |
 | `stream` | 连续采集：`op` 为 `start` / `stop` / `frames` / `mode` |
 | `playbook` | 程序性 playbook：`list` / `get` / `save` / `note` / `delete` / `apply` |
-| `advanced` | 应急入口：调用 23 个底层动作；不传 `name` 时列出它们 |
+| `advanced` | 应急入口：调用 24 个底层动作；不传 `name` 时列出它们 |
 | `help` | 查看某个动作的完整参数和说明 |
 
 动作成功回“已执行”，默认附动作结束后的结果图；带 `expect` 时根据验收结果写“已执行，expect 通过”“已执行，验收状态未确认”或“已执行，后续预测步骤失败”。失败回执以 `[意图] 结果: 失败` 开头并附原因。成功回执带图时会附一行 `[回执]`，说明这张图就是动作后的结果画面。
 
-底层的 `screen_*`、`whale_playbook_*` 动作仍然保留，但不再作为顶层 action 直接暴露；正常任务使用高层意图，只有高层覆盖不到时才走 `advanced`。
+底层的 `screen_*`、`whale_playbook_*`、`whale_app` 动作仍然保留，但不再作为顶层 action 直接暴露；正常任务使用高层意图，只有高层覆盖不到时才走 `advanced`。
 
 ## 动作回执
 
@@ -168,6 +187,7 @@ whale({ action: "observe", args: { tileIds: ["r2c2"] } })
 | `activeObservePollMs` | `250` | 主动观察的取帧间隔（毫秒） |
 | `playbookDir` | `$DSH_HOME/whale-eye/playbooks` | playbook 存储目录；没有 `DSH_HOME` 时用 `~/.dsh/whale-eye/playbooks` |
 | `playbookReminder` | `true` | 在屏幕结果里附带简短的 playbook 提醒 |
+| `playbookMaintenanceReminder` | `true` | 本轮执行过实际桌面操作、自然停下时，用独立的 `turn-stopping` steer 追加一次 playbook 维护提醒；不写进动作回执 |
 | `asyncLookahead` | `true` | 带 `expect` 的动作是否启用后台下一步预测 |
 | `asyncLookaheadMaxSteps` | `4` | 一次工具调用最多连续执行几步（含当前动作） |
 | `asyncLookaheadTimeoutMs` | `10000` | 后台预测的超时时间（毫秒） |
@@ -186,6 +206,8 @@ whale({ action: "observe", args: { tileIds: ["r2c2"] } })
 4. 实际用过后用 `op:"note"` 记成功或失败；持续失败就重写或删除。
 
 playbook 里应写语义目标，不写绝对坐标。`prep` 只能包含低风险准备动作：滚动、找到目标并移过去、单纯移动鼠标；保存时出现点击、输入或按键会被拒绝。即使有 playbook，点击和输入仍由模型明确发起。
+
+收尾维护不附加在工具回执里。本轮只要调用过鲸眼的实际桌面操作（点击、输入、按键、拖动或应用控制等），宿主触发 `agent/turn-stopping` 时会检查待维护状态：若还没成功 `save`、`note` 或 `delete`，插件用 `agent.steer` 追加一条独立的 `<system-reminder>` 消息。它发生在本轮首次最终回复提交之后、回合真正关闭之前，会让同一用户回合再走一步：模型判断流程可复用就补记，没有新经验或仍在等主人就直接结束。每个回合最多提醒一次，被取消或没有 `steer` 的宿主不追发；扫描观察、纯滚动、读取 playbook 和准备动作不会触发。可用 `playbookMaintenanceReminder: false` 关闭。
 
 ## 异步下一步预测（实验性）
 
@@ -224,6 +246,7 @@ playbook 里应写语义目标，不写绝对坐标。`prep` 只能包含低风�
 - OCR 依赖系统语言包，可能错字、漏字；区域框错或字太小会漏读。完整、可靠的语义应优先看截图和控件。
 - UI Automation 只读取前台窗口；部分 WinUI、CEF、Electron、自绘或游戏窗口的控件不完整。
 - 桌面图标枚举依赖 Explorer 的桌面列表；桌面被关闭、Explorer 未运行时枚举失败并拒绝猜测。快速回执只有 250ms，冷启动界面可能只确认到窗口而来不及读到控件；超过时限绝不会补发。已就绪的窗口也可能因控件树过大只返回标记为截断的前缀。
+- `app close` 目前按可见窗口判断候选：同一个进程有多个可见窗口（例如 QQ 音乐同时有主窗口和桌面歌词）时，即使给了精确 `pid` 并设 `force:true` 也可能报“匹配结果不唯一”；此时给该 PID 下唯一的主窗口精确标题作为 `name` 再强制关闭。`open` 的 250ms 回执只是启动请求，冷启动后应稍后用 `list` 确认 PID 和窗口。
 - 备选模式的 GDI 截图对 GPU 独占全屏可能无效；连续模式使用 DXGI，不可用时回退 GDI。
 - 主动注入不会中断模型当前回答或正在执行的工具步骤，只会在下一步进入；但会用 `agent.steer` 主动唤醒空闲模型，不再等模型先发动作。它也不会更新 `imgX/imgY` 基准。
 - 主动观察按整屏缩略图做变化检测，后台动画、光标闪烁等也可能被当成变化。
@@ -234,4 +257,4 @@ playbook 里应写语义目标，不写绝对坐标。`prep` 只能包含低风�
 
 MIT
 
-版本：0.7.2-OA
+版本：0.7.2-OB

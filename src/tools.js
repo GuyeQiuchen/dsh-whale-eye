@@ -4,7 +4,19 @@ import { grabScreen, grabScreenNative, grabFrameRgb, saveFramePng, pickCaptureSi
 import { describeMapping } from './mapping.js'
 import { imageToScreen } from './mapping.js'
 import { clickAt, moveTo, dragFromTo, scrollAt, typeString, pressKeyName, hotkeyCombo } from './input.js'
-import { windowHandleByTitle, focusWindow, screenMetrics, foregroundWindow, listWindows } from './win32.js'
+import { windowHandleByTitle, focusWindow, screenMetrics, foregroundWindow, listWindows, isForeground, processImageByPid, PostMessageW } from './win32.js'
+import {
+  APP_OPEN_WAIT_MS,
+  APP_CLOSE_WAIT_MS,
+  enrichAppWindows,
+  selectAppWindows,
+  describeAppWindow,
+  formatAppWindows,
+  formatAmbiguousSelection,
+  launchRegisteredApp,
+  terminateProcessByPid,
+  processAlive,
+} from './app-control.js'
 import { performance } from 'node:perf_hooks'
 import {
   DesktopWorker,
@@ -157,6 +169,11 @@ export function createTools(ctx, config, hooks = {}) {
   const notifyPlaybooksChanged = () => {
     try { hooks.onPlaybookChange?.() } catch (error) {
       ctx.logger?.warn?.(`[dsh-whale-eye] playbook skill 刷新失败: ${error?.message ?? error}`)
+    }
+  }
+  const notifyPlaybookMaintained = (exec) => {
+    try { hooks.onPlaybookMaintained?.(exec) } catch (error) {
+      ctx.logger?.warn?.(`[dsh-whale-eye] playbook 收尾状态更新失败: ${error?.message ?? error}`)
     }
   }
   const playbookHint = () => {
@@ -757,6 +774,158 @@ export function createTools(ctx, config, hooks = {}) {
     }
   }
 
+  /** 桌面焦点即将变化：作废旧控件编号、旧截图映射，并撤回上一轮尚未投递的瓦片。 */
+  function invalidateUiState(exec) {
+    stopActiveObservation(exec?.agent)
+    rememberControlRefs(exec, new Map(), null)
+    last = null
+  }
+
+  function appWindows() {
+    return enrichAppWindows(listWindows(), processImageByPid)
+  }
+
+  async function finishAppAction(exec, args, beforeFrame, actionName, startedAt, actionText) {
+    return await finishAction(exec, args, beforeFrame, actionName, startedAt, actionText)
+  }
+
+  async function openAppResult(args, exec) {
+    const name = String(args.name ?? '').trim()
+    if (!name) return { appReceipt: true, text: '未启动：open 需要非空的 name（Windows 登记的应用名、可执行文件名或路径）' }
+    if (args.pid !== undefined) return { appReceipt: true, text: '未启动：pid 只用于 focus/close，open 请给 name' }
+    if (args.force === true) return { appReceipt: true, text: '未启动：force 只用于 close，open 不使用 force' }
+    const startedAt = Date.now()
+    const plan = actionReceiptPlan(args, config)
+    const beforeFrame = plan.captureBefore ? tryGrabFrameRgb() : null
+    const before = { foregroundHandle: foregroundWindow()?.handle, windows: listWindows() }
+    invalidateUiState(exec)
+
+    const launched = await launchRegisteredApp(name)
+    if (!launched?.ok) {
+      const detail = launched?.uncertain
+        ? `启动结果未知：${launched.error}`
+        : `未启动：${launched?.error || '启动助手没有返回原因'}`
+      const text = `${detail}\n旧截图基准、控件编号和待投递瓦片已作废`
+      if (launched?.uncertain) return await finishAppAction(exec, args, beforeFrame, 'app-open', startedAt, text)
+      return { appReceipt: true, text }
+    }
+    const description = launched.kind === 'registered'
+      ? `Windows 开始菜单登记「${launched.target}」`
+      : `系统入口 ${launched.target}`
+    const deadline = performance.now() + APP_OPEN_WAIT_MS
+    let candidate = null
+    while (performance.now() < deadline) {
+      candidate = findLaunchCandidate(before, foregroundWindow(), listWindows())
+      if (candidate) break
+      await sleep(10)
+    }
+    if (!candidate) {
+      const text = `已请求启动「${name}」（${description}），但 ${APP_OPEN_WAIT_MS}ms 内未确认到新窗口或前台切换。启动请求已发出，不等于窗口已就绪；不会后台等待或稍后补发，需要时重新 observe({controls:true})。回执图是取图时的当前屏幕。`
+      return await finishAppAction(exec, args, beforeFrame, 'app-open', startedAt, text)
+    }
+    if (!isForeground(candidate.hwndRaw)) focusWindow(candidate.hwndRaw)
+    const enriched = enrichAppWindows([listWindows().find((win) => String(win.handle) === String(candidate.handle)) || candidate], processImageByPid)[0]
+    const focused = isForeground(candidate.hwndRaw)
+    const kindLabel = candidate.kind === 'new-window' ? '新窗口' : candidate.kind === 'activated' ? '原本已有、被激活的窗口' : '前台窗口'
+    const foreground = foregroundWindow()
+    const text = `已请求启动「${name}」（${description}），${APP_OPEN_WAIT_MS}ms 内确认到${kindLabel}：${describeAppWindow(enriched)}${focused ? '，现在在前台' : `，但未能切到前台（当前是「${foreground?.title || foreground?.class || '未知'}」）`}。窗口已经出现不代表内部控件或界面已就绪；不会后台补发。`
+    return await finishAppAction(exec, args, beforeFrame, 'app-open', startedAt, text)
+  }
+
+  async function focusAppResult(args, exec) {
+    if (args.force === true) return { appReceipt: true, text: '未切换：force 只用于 close' }
+    const selection = selectAppWindows(appWindows(), { name: args.name, pid: args.pid })
+    if (!selection.ok) {
+      return { appReceipt: true, text: selection.windows ? formatAmbiguousSelection(selection, '切换') : `未切换：${selection.error}` }
+    }
+    const target = selection.windows[0]
+    const startedAt = Date.now()
+    const plan = actionReceiptPlan(args, config)
+    const beforeFrame = plan.captureBefore ? tryGrabFrameRgb() : null
+    invalidateUiState(exec)
+    focusWindow(target.hwndRaw)
+    const current = foregroundWindow()
+    const verified = isForeground(target.hwndRaw)
+    const text = verified
+      ? `已切到前台：${describeAppWindow(target)}`
+      : `未能确认切到前台：目标是 ${describeAppWindow(target)}，当前前台是「${current?.title || current?.class || '未知'}」（PID ${current?.pid ?? '?'}）。可能被 Windows 前台锁定或权限边界拦截；未重复尝试。`
+    return await finishAppAction(exec, args, beforeFrame, 'app-focus', startedAt, text)
+  }
+
+  async function closeAppResult(args, exec) {
+    if (args.pid !== undefined && Number(args.pid) === process.pid) return { appReceipt: true, text: '未关闭：目标是当前 DSH 宿主进程，拒绝结束自己' }
+    const windows = appWindows()
+    const selection = selectAppWindows(windows, { name: args.name, pid: args.pid })
+    const force = args.force === true
+    let targets = selection.windows || []
+    let pid = Number(args.pid) || 0
+    if (!selection.ok) {
+      if (force && !selection.windows && selection.candidates?.length) {
+        const matched = selection.candidates
+        const pids = new Set(matched.map((win) => Number(win.pid)))
+        if (pids.size === 1) {
+          targets = matched
+          pid = [...pids][0]
+        } else return { appReceipt: true, text: formatAmbiguousSelection(selection, '结束进程') }
+      } else {
+        return { appReceipt: true, text: selection.windows ? formatAmbiguousSelection(selection, force ? '结束进程' : '关闭') : `未关闭：${selection.error}` }
+      }
+    }
+    if (force && !pid) pid = Number(targets[0]?.pid) || 0
+    if (force && (!Number.isInteger(pid) || pid <= 0)) return { appReceipt: true, text: '未结束：无法确定目标 PID' }
+    if (!targets.length) return { appReceipt: true, text: '未关闭：没有可用的目标窗口' }
+    if (targets.some((win) => Number(win.pid) === process.pid)) return { appReceipt: true, text: '未关闭：目标是当前 DSH 宿主进程，拒绝结束自己' }
+    const startedAt = Date.now()
+    const plan = actionReceiptPlan(args, config)
+    const beforeFrame = plan.captureBefore ? tryGrabFrameRgb() : null
+    invalidateUiState(exec)
+
+    if (force) {
+      if (pid === process.pid) return { appReceipt: true, text: '未关闭：目标是当前 DSH 宿主进程，拒绝结束自己' }
+      const result = await terminateProcessByPid(pid, { alive: processAlive, sleep })
+      const target = targets[0]
+      const text = result.ok
+        ? `已强制结束进程 PID ${pid}（${target.process || '进程名未知'}），关闭了它的 ${targets.length} 个匹配窗口。force 不会等待保存确认；其他进程不受影响。`
+        : `未能确认强制结束 PID ${pid}：${result.error || '进程仍存在'}。未重试。`
+      return await finishAppAction(exec, args, beforeFrame, 'app-kill', startedAt, text)
+    }
+
+    const target = targets[0]
+    const handle = String(target.handle)
+    const sent = PostMessageW(target.hwndRaw, 0x0010, 0, 0)
+    if (!sent) {
+      const text = `未能向窗口发送正常关闭请求：${describeAppWindow(target)}。窗口未确认关闭。`
+      return await finishAppAction(exec, args, beforeFrame, 'app-close', startedAt, text)
+    }
+    const deadline = performance.now() + APP_CLOSE_WAIT_MS
+    let exists = true
+    while (performance.now() < deadline) {
+      exists = listWindows().some((win) => String(win.handle) === handle)
+      if (!exists) break
+      await sleep(25)
+    }
+    const text = exists
+      ? `已向窗口发送正常关闭请求，但 ${APP_CLOSE_WAIT_MS}ms 内窗口仍在：${describeAppWindow(target)}。它可能正在等待保存确认或未响应，未强制结束；请根据回执图处理。`
+      : `已关闭窗口：${describeAppWindow(target)}（发送正常关闭请求后 ${APP_CLOSE_WAIT_MS}ms 内确认窗口消失）。这不保证进程已退出，它可能还有别的窗口或留在托盘。`
+    return await finishAppAction(exec, args, beforeFrame, 'app-close', startedAt, text)
+  }
+
+  async function screenAppResult(args, exec) {
+    try {
+      if (args.op === 'list') {
+        if (args.force === true) return { text: '未列出：force 只用于 close' }
+        return { text: formatAppWindows(appWindows()) }
+      }
+      if (args.force === true && args.op !== 'close') return { appReceipt: true, text: '未执行：force 只用于 close' }
+      if (args.op === 'open') return await openAppResult(args, exec)
+      if (args.op === 'focus') return await focusAppResult(args, exec)
+      if (args.op === 'close') return await closeAppResult(args, exec)
+      return { text: `[app] 结果: 失败：未知 op ${args.op}` }
+    } catch (error) {
+      return { appReceipt: true, text: `[app] 操作失败：${error?.message || error}` }
+    }
+  }
+
   /**
    * 在现有 click 里的按名打开，不新增工具。
    * 固定只等 250ms：要么随本次结果带回窗口与控件前缀，要么只报未就绪；不创建后台等待器，不 steer 补发。
@@ -776,9 +945,7 @@ export function createTools(ctx, config, hooks = {}) {
       if (!found.ok) return { desktopReceipt: true, text: `未点击：${found.error}` }
 
       // 桌面即将切到前台，旧控件编号和旧截图基准都不再可信；旧变化观察也不应与这次快速回执混在一起。
-      stopActiveObservation(exec?.agent)
-      rememberControlRefs(exec, new Map(), null)
-      last = null
+      invalidateUiState(exec)
       if (!isDesktopWindow(foregroundWindow())) {
         hotkeyCombo(['win', 'd'])
         const settleStarted = performance.now()
@@ -1316,9 +1483,10 @@ export function createTools(ctx, config, hooks = {}) {
     output: text,
     timeoutMs: 10000,
     isConcurrencySafe: () => false,
-    execute(args) {
+    execute(args, exec) {
       try {
         const item = playbookStore.save(args)
+        notifyPlaybookMaintained(exec)
         notifyPlaybooksChanged()
         return `已保存 playbook ${item.name}（rev ${item.revision}）。whale-eye-fast skill 已刷新；需要最新内容时重新加载它或用 whale({action:"whale_playbook_get", args:{name:"${item.name}"}}) 读取。`
       } catch (error) {
@@ -1337,9 +1505,10 @@ export function createTools(ctx, config, hooks = {}) {
     output: text,
     timeoutMs: 10000,
     isConcurrencySafe: () => false,
-    execute(args) {
+    execute(args, exec) {
       try {
         const item = playbookStore.note(args.name, args.outcome)
+        notifyPlaybookMaintained(exec)
         notifyPlaybooksChanged()
         return `已记录 ${item.name}：成功 ${item.successCount} / 失败 ${item.failureCount}`
       } catch (error) {
@@ -1357,10 +1526,11 @@ export function createTools(ctx, config, hooks = {}) {
     output: text,
     timeoutMs: 10000,
     isConcurrencySafe: () => false,
-    execute(args) {
+    execute(args, exec) {
       try {
         const removed = playbookStore.remove(args.name)
         if (!removed) return `没有 playbook ${args.name}，未删除。`
+        notifyPlaybookMaintained(exec)
         notifyPlaybooksChanged()
         return `已删除 playbook ${args.name}，whale-eye-fast skill 已刷新。`
       } catch (error) {
@@ -1769,13 +1939,38 @@ export function createTools(ctx, config, hooks = {}) {
     return { ...(parameters ?? {}), ...extras }
   }
 
+  const appTool = defineTool({
+    name: 'whale_app',
+    description: '高层 app 意图的内部执行器。list 只列可见窗口；open 按 Windows 登记入口启动；focus 切前台；close 默认只向唯一窗口发正常关闭请求，force:true 才强制结束明确目标的进程。',
+    parameters: {
+      op: { type: 'string', required: true, enum: ['list', 'open', 'focus', 'close'], description: '应用操作' },
+      name: { type: 'string', description: 'open：Windows 登记的应用名、PATH 中可执行文件名或现有文件路径；focus/close：窗口标题或进程名的一部分' },
+      pid: { type: 'number', description: 'focus/close：精确 PID；与 name 同时给出时两者都需匹配' },
+      force: { type: 'boolean', description: 'close：true 时强制结束匹配到的唯一进程，不等待保存；默认 false 只发正常窗口关闭请求' },
+      observe: { type: 'boolean', description: '是否附动作结果图，默认 true' },
+    },
+    output: receiptOutput,
+    timeoutMs: 45000,
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      return await screenAppResult(args, exec)
+    },
+  })
+
   const baseTools = [
     shotTool, tileTool, controlsTool, actTool, clickTool, prepareTool, moveTool, dragTool, scrollTool,
-    typeTool, keyTool, hotkeyTool, seqTool,
+    typeTool, keyTool, hotkeyTool, seqTool, appTool,
     streamStartTool, streamStopTool, streamFramesTool,
     modeTool,
     playbookListTool, playbookGetTool, playbookSaveTool, playbookNoteTool, playbookDeleteTool, playbookApplyTool,
   ]
   const wrappedTools = baseTools.map(withLookahead)
-  return [createWhaleEngine({ primitives: wrappedTools })]
+  return [createWhaleEngine({
+    primitives: wrappedTools,
+    onExecuted: (info) => {
+      try { hooks.onWhaleExecuted?.(info) } catch (error) {
+        ctx.logger?.warn?.(`[dsh-whale-eye] 记录桌面动作失败: ${error?.message ?? error}`)
+      }
+    },
+  })]
 }

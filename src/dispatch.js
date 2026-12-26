@@ -244,6 +244,7 @@ export function createWhaleTool({
   groups = ACTION_GROUPS,
   hiddenCommands = [],
   description,
+  onExecuted,
 }) {
   const list = Array.from(commands instanceof Map ? commands.values() : commands)
   const byName = new Map(list.map((command) => [command.name, command]))
@@ -289,7 +290,11 @@ export function createWhaleTool({
           text: `action "${action}" 参数不合法：\n- ${errors.join('\n- ')}\n用 whale({action:"help", args:{name:"${action}"}}) 查看完整参数。`,
         }
       }
-      return normalizeResult(await command.execute(args, exec))
+      const result = normalizeResult(await command.execute(args, exec))
+      if (typeof onExecuted === 'function') {
+        try { await onExecuted({ action, args, result, exec }) } catch { /* 旁路观察不能影响工具结果 */ }
+      }
+      return result
     },
   })
 }

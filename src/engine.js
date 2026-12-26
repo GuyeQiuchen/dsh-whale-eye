@@ -36,6 +36,11 @@ export const INTENT_META = {
     risk: '操作',
     summary: '从起点拖到终点',
   },
+  app: {
+    group: '操作',
+    risk: '操作',
+    summary: '应用级动作：list / open / focus / close；系统接口启动、切前台和关闭，带结果回执',
+  },
   stream: {
     group: '流程',
     risk: '配置',
@@ -56,7 +61,7 @@ export const INTENT_META = {
 const TOOL_DESCRIPTION = [
   'dsh-whale-eye 执行引擎的唯一入口。用 action 选择高层意图，args 是该意图的参数对象；也可以把参数直接平铺在调用里（兼容，推荐用 args）。',
   '看：observe（截图；controls:true 附前台控件，desktopIcons:true 按准确显示名称+图标本体坐标列桌面图标，tileIds:["r2c2"] 放大局部）',
-  '操作：click（可按 target:{text}/ref/坐标/desktopIcon:"微信"；桌面图标由系统枚举名称和本体中心，必要时切到桌面后默认双击，只在本次回执同步等 250ms，读到控件就返回，超时绝不后台补发；其余场景由插件找目标、滚到可见、移鼠标、点击、回执）、type（text 必填，可给 target/ref/坐标先聚焦）、key（keys 数组，单键或组合键）、scroll、drag',
+  '操作：click（可按 target:{text}/ref/坐标/desktopIcon:"微信"；桌面图标由系统枚举名称和本体中心，必要时切到桌面后默认双击，只在本次回执同步等 250ms，读到控件就返回，超时绝不后台补发；其余场景由插件找目标、滚到可见、移鼠标、点击、回执）、type（text 必填，可给 target/ref/坐标先聚焦）、key（keys 数组，单键或组合键）、scroll、drag、app（list 查可见窗口；open 按已登记名称/可执行名或路径启动；focus 切前台；close 默认正常关闭窗口，force:true 才强制结束唯一目标进程；均不靠图标或 OCR）',
   '流程：stream（op: start/stop/frames/mode）、playbook（op: list/get/save/note/delete/apply）',
   '高级：advanced（应急调用底层 screen_* 动作；正常桌面任务优先用上面的高层意图）',
   'help：查看完整参数；例如 whale({action:"help", args:{name:"click"}})',
@@ -182,7 +187,7 @@ function targetPrepare(args) {
   }
 }
 
-export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
+export function createWhaleEngine({ primitives, timeoutMs = 120000, onExecuted }) {
   const list = Array.from(primitives instanceof Map ? primitives.values() : primitives)
   const byName = new Map(list.map((primitive) => [primitive.name, primitive]))
 
@@ -366,6 +371,21 @@ export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
       },
     },
     {
+      name: 'app',
+      description: '应用级操作，不靠图标、OCR 或任务管理器。op=list 只读列出可见应用窗口和 PID/进程；op=open 按 Windows 开始菜单登记的显示名、PATH 中的可执行文件名或现有文件路径启动，name 必填；op=focus 切到匹配的已有窗口；op=close 关闭唯一匹配窗口。聚焦/关闭用 name（标题或进程名一部分）或精确 pid，多个候选会返回列表要求缩小范围。open 在启动请求发出后只同步等 250ms 确认新窗口或前台切换，过期不后台补发。close 默认只发正常关闭请求并等 800ms，不强制结束；只有明确 force:true 才强制结束匹配到的唯一进程，不等保存确认。所有会改变窗口状态的操作先作废旧控件编号、旧截图映射和待投递瓦片，默认像其他动作一样在完成后取回执图并更新截图基准；游戏/应用内部是否加载完成仍需看回执或再 observe。',
+      parameters: {
+        op: { type: 'string', required: true, enum: ['list', 'open', 'focus', 'close'], description: '要执行的应用操作' },
+        name: { type: 'string', description: 'open：如 "QQ音乐"、"notepad.exe" 或完整路径；focus/close：窗口标题或进程名的一部分，如 "QQMusic" 或 "字符映射表"' },
+        pid: { type: 'number', description: 'focus/close：精确进程 PID；和 name 同给时两者都要匹配。open/list 不用' },
+        force: { type: 'boolean', description: '只用于 close；true 强制结束唯一目标进程，不等保存；默认 false 只向窗口发正常关闭请求' },
+        observe: { type: 'boolean', description: '是否附动作后的结果图，默认 true；传 false 只回文字' },
+      },
+      async execute(args, exec) {
+        const result = await invoke('whale_app', pick(args, ['op', 'name', 'pid', 'force', 'observe']), exec)
+        return asResult(result)
+      },
+    },
+    {
       name: 'stream',
       description: '连续采集管理。op=start/stop/frames/mode。frames 用 n 取帧；没在采集时自动短采 1.5 秒后停止。mode 不带 mode 时只查询当前模式。',
       parameters: {
@@ -414,7 +434,7 @@ export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
     },
     {
       name: 'advanced',
-      description: '应急底层动作。正常桌面任务优先用 observe/click/type/key/scroll/drag/stream/playbook。传 name 和 args 调 screen_* 或 whale_playbook_* 底层动作；不传 name 时列出所有底层动作。',
+      description: '应急底层动作。正常桌面任务优先用 observe/click/type/key/scroll/drag/app/stream/playbook。传 name 和 args 调内部底层动作；不传 name 时列出所有底层动作。',
       parameters: {
         name: { type: 'string', description: '底层动作名，如 screen_shot；不传则列出底层动作' },
         args: { type: 'object', additionalProperties: true, description: '底层动作的参数对象；也可以把底层参数直接平铺在 advanced 的 args 里' },
@@ -450,5 +470,6 @@ export function createWhaleEngine({ primitives, timeoutMs = 120000 }) {
     hiddenCommands: list,
     description: TOOL_DESCRIPTION,
     timeoutMs,
+    onExecuted,
   })
 }

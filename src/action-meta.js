@@ -23,6 +23,11 @@ export const ACTION_META = {
     risk: '操作',
     summary: '按控件批量执行 UIA 动作',
   },
+  whale_app: {
+    group: '操作',
+    risk: '操作',
+    summary: '应用级控制内部执行器：list/open/focus/close（关闭默认正常请求，force 才强杀）',
+  },
   screen_click: {
     group: '操作',
     risk: '操作',

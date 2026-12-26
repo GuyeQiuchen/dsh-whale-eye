@@ -14,6 +14,7 @@ import { stopStream } from './stream.js'
 import { setMode, getMode } from './mode.js'
 import { stopAllActiveObservers } from './active-observe.js'
 import { createPlaybookStore, renderFastSkill, FAST_SKILL_NAME, FAST_SKILL_DESCRIPTION } from './playbooks.js'
+import { createPlaybookMaintenanceTracker } from './playbook-maintenance.js'
 import { normalizeConfig } from './config.js'
 
 export const name = 'dsh-whale-eye'
@@ -28,6 +29,7 @@ export const Config = hasHostRuntime
     activeObservePollMs: z.number().default(250).description('主动观察的取帧间隔（毫秒，默认 250）'),
     playbookDir: z.string().description('playbook 存哪里，默认 $DSH_HOME/whale-eye/playbooks（没有 DSH_HOME 时用 ~/.dsh/whale-eye/playbooks）'),
     playbookReminder: z.boolean().default(true).description('在 observe 和变化注入的结果里附带简短 playbook 提醒；不再按用户回合注入'),
+    playbookMaintenanceReminder: z.boolean().default(true).description('本轮用鲸眼执行过实际桌面操作且自然停下时，通过独立的 turn-stopping steer 追加一次 playbook 维护提醒；不写进动作回执'),
     asyncLookahead: z.boolean().default(true).description('动作带有 expect 时，边执行边后台预测低风险下一步；预测会多花一次模型调用'),
     asyncLookaheadMaxSteps: z.number().default(4).description('一次工具调用最多连续执行多少步（含当前动作），防止预测链失控'),
     asyncLookaheadTimeoutMs: z.number().default(10000).description('后台预测超过多久就放弃，继续只返回当前动作'),
@@ -46,6 +48,10 @@ export function apply(ctx, config) {
   const resolved = resolveConfig(config)
   const disposers = []
   const playbookStore = createPlaybookStore(resolved.playbookDir || undefined)
+  const maintenanceTracker = createPlaybookMaintenanceTracker({
+    enabled: resolved.playbookMaintenanceReminder !== false,
+    logger: ctx.logger,
+  })
   let skillRegistry = null
   let disposeSkill = null
 
@@ -93,7 +99,23 @@ export function apply(ctx, config) {
     ctx.logger?.warn?.(`[dsh-whale-eye] Win32 unavailable, tools will report the failure: ${error?.message ?? error}`)
   }
 
-  for (const tool of createTools(ctx, resolved, { playbookStore, onPlaybookChange: registerFastSkill })) {
+  if (typeof ctx.on === 'function') {
+    try {
+      const disposeMaintenance = ctx.on('agent/turn-stopping', async (payload) => {
+        await maintenanceTracker.onTurnStopping(payload)
+      })
+      if (typeof disposeMaintenance === 'function') disposers.push(disposeMaintenance)
+    } catch (error) {
+      ctx.logger?.warn?.(`[dsh-whale-eye] could not register playbook maintenance reminder: ${error?.message ?? error}`)
+    }
+  }
+
+  for (const tool of createTools(ctx, resolved, {
+    playbookStore,
+    onPlaybookChange: registerFastSkill,
+    onWhaleExecuted: maintenanceTracker.observeWhaleCall,
+    onPlaybookMaintained: maintenanceTracker.markPlaybookMaintained,
+  })) {
     try {
       const dispose = ctx.tools.register(tool)
       if (typeof dispose === 'function') disposers.push(dispose)
