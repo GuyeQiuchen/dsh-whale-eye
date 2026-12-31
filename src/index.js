@@ -30,10 +30,6 @@ export const Config = hasHostRuntime
     playbookDir: z.string().description('playbook 存哪里，默认 $DSH_HOME/whale-eye/playbooks（没有 DSH_HOME 时用 ~/.dsh/whale-eye/playbooks）'),
     playbookReminder: z.boolean().default(true).description('在 observe 和变化注入的结果里附带简短 playbook 提醒；不再按用户回合注入'),
     playbookMaintenanceReminder: z.boolean().default(true).description('本轮用鲸眼执行过实际桌面操作且自然停下时，通过独立的 turn-stopping steer 追加一次 playbook 维护提醒；不写进动作回执'),
-    asyncLookahead: z.boolean().default(true).description('动作带有 expect 时，边执行边后台预测低风险下一步；预测会多花一次模型调用'),
-    asyncLookaheadMaxSteps: z.number().default(4).description('一次工具调用最多连续执行多少步（含当前动作），防止预测链失控'),
-    asyncLookaheadTimeoutMs: z.number().default(10000).description('后台预测超过多久就放弃，继续只返回当前动作'),
-    asyncLookaheadNextSettleMs: z.number().default(300).description('每执行完一个预测动作后等多久再截图验收'),
     mode: z.string().default('default').description('工作模式：default 四合一拼接 / continuous DXGI 连续采集（点后给过程网格）；运行中可用 whale 的 action:"stream", args:{op:"mode"} 切换'),
   })
   : undefined

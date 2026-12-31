@@ -65,7 +65,7 @@ const TOOL_DESCRIPTION = [
   '流程：stream（op: start/stop/frames/mode）、playbook（op: list/get/save/note/delete/apply）',
   '高级：advanced（应急调用底层 screen_* 动作；正常桌面任务优先用上面的高层意图）',
   'help：查看完整参数；例如 whale({action:"help", args:{name:"click"}})',
-  '规则：先看后操作；图片坐标用 imgX/imgY，屏幕坐标用 x/y；动作成功后回“已执行”，失败给原因；默认附动作结束后的结果图，observe:false 才跳过并关闭这次动作后的主动观察；回执带图时，那张图就是动作完成后的结果画面，可直接用于判断，不要仅为确认再截屏；只有 expect 失败或未确认、画面看不清，或需要 OCR/控件/放大细节时才 observe；动作后默认继续观察 10 秒，画面一有变化，插件就会立刻唤醒你并把变化瓦片送入下一步，不需要先等下一个动作（activeObserveMs=0 可关闭）；提供 expect 时启用异步下一步预测与验收；图片已随结果返回，不必再 read_image；动作型任务建议 reasoningEffort 开 low/medium。',
+  '规则：先看后操作；图片坐标用 imgX/imgY，屏幕坐标用 x/y；动作成功后回“已执行”，失败给原因；默认附动作结束后的结果图，observe:false 才跳过并关闭这次动作后的主动观察；回执带图时，那张图就是动作完成后的结果画面，可直接用于判断，不要仅为确认再截屏；只有 expect 失败或未确认、画面看不清，或需要 OCR/控件/放大细节时才 observe；动作后默认继续观察 10 秒，画面一有变化，插件就会立刻唤醒你并把变化瓦片送入下一步，不需要先等下一个动作（activeObserveMs=0 可关闭）；提供 expect 时只对当前动作做一次结果验收，不自动继续执行下一步；图片已随结果返回，不必再 read_image；动作型任务建议 reasoningEffort 开 low/medium。',
 ].join('\n')
 
 function isObject(value) {
@@ -108,25 +108,21 @@ function operationReceipt(label, result, expect) {
   const lines = base.text.split('\n')
   const firstVerified = base.text.includes('[验收] expect 通过')
   const coreText = lines
-    .filter((line) => !line.startsWith('[异步预测]') && line !== '[验收] expect 通过')
+    .filter((line) => line !== '[验收] expect 通过')
     .join('\n')
   // 低层成功回执的首行固定以“已”开头；目标名、控件名里出现“失败/无法”等字样时不能误判。
   const coreFailed = !firstNonEmptyLine(base.text).startsWith('已') && looksFailed(coreText)
   const firstExpectFailed = /当前动作的 expect 未通过/.test(base.text) && !firstVerified
-  const predictionFailed = /\[异步预测\].*(失败|未通过)/.test(base.text)
   if (coreFailed || firstExpectFailed) {
     return {
       ...base,
       text: `[${label}] 结果: 失败\n${base.text}`,
     }
   }
-  // 正常成功首行只留“已执行”；只保留异步预测尾注和图片回退路径，图片和回执提示由 base 另行附带。
-  const extra = lines.filter((line) => line.startsWith('[异步预测]') || line.startsWith('截图: ') || line.startsWith('动作后最终画面: '))
+  // 正常成功首行只留“已执行”；图片回退路径另行保留，回执提示在下面统一附带。
+  const extra = lines.filter((line) => line.startsWith('截图: ') || line.startsWith('动作后最终画面: '))
   if (expect) {
-    let status
-    if (predictionFailed) status = '已执行，后续预测步骤失败'
-    else if (firstVerified) status = '已执行，expect 通过'
-    else status = '已执行，验收状态未确认'
+    const status = firstVerified ? '已执行，expect 通过' : '已执行，验收状态未确认'
     return { ...base, text: [status, ...extra].join('\n') + (base.image ? `\n[回执] ${RECEIPT_IMAGE_GUIDANCE}` : '') }
   }
   return { ...base, text: ['已执行', ...extra].join('\n') + (base.image ? `\n[回执] ${RECEIPT_IMAGE_GUIDANCE}` : '') }
@@ -156,7 +152,7 @@ const CLICK_OPTIONS = {
 const OBSERVE_OPTIONS = {
   observe: { type: 'boolean', description: '动作后是否附结果图片，默认 true；传 false 才不附图并关闭这次动作后的主动观察；回执图就是动作后的结果画面' },
   purpose: { type: 'string', description: '可选：这一步要做什么' },
-  expect: { type: 'object', description: '可选：成功验收条件；提供后启用异步下一步预测' },
+  expect: { type: 'object', description: '可选：成功验收条件；只对当前动作做验收，不自动执行下一步' },
 }
 
 const OBSERVE_OPTIONS_KEY_TYPE = {
@@ -175,8 +171,6 @@ const TARGET_FIELDS = {
   ref: { type: 'string', description: '最近一次 observe({controls:true}) 返回的控件编号，如 U1' },
   target: TARGET_SCHEMA,
 }
-
-const EXPECT_DESCRIPTION = '期望成功时的验收条件；提供后启用异步下一步预测和结果验收'
 
 function targetPrepare(args) {
   if (args.reveal === false) return undefined

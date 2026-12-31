@@ -7,7 +7,7 @@ DeepSeek Harness 的 Windows 屏幕操作插件。模型只看到一个 `whale` 
 1. **投影**：把截图、原分辨率瓦片、放大图和 OCR／控件坐标，准确换算回屏幕物理像素。
 2. **观察**：全屏看布局，原生瓦片看细节；动作后默认继续观察，把画面变化主动送到模型的下一步。
 
-定位、滚动、鼠标轨迹、回执、playbook 和异步预测，都是围绕这两件事搭起来的。
+定位、滚动、鼠标轨迹、回执和 playbook，都是围绕这两件事搭起来的。
 
 ## 默认行为
 
@@ -147,7 +147,7 @@ whale({ action: "app", args: { op: "close", pid: 1234, force: true } })
 
 ```js
 whale({ action: "observe", args: {} })
-whale({ action: "click", args: { target: { text: "继续" }, expect: { resultOk: true } } })
+whale({ action: "click", args: { target: { text: "继续" }, expect: { type: "resultOk" } } })
 whale({ action: "type", args: { text: "你好", target: { text: "搜索框" } } })
 whale({ action: "observe", args: { tileIds: ["r2c2"] } })
 ```
@@ -166,7 +166,7 @@ whale({ action: "observe", args: { tileIds: ["r2c2"] } })
 | `advanced` | 应急入口：调用 24 个底层动作；不传 `name` 时列出它们 |
 | `help` | 查看某个动作的完整参数和说明 |
 
-动作成功回“已执行”，默认附动作结束后的结果图；带 `expect` 时根据验收结果写“已执行，expect 通过”“已执行，验收状态未确认”或“已执行，后续预测步骤失败”。失败回执以 `[意图] 结果: 失败` 开头并附原因。成功回执带图时会附一行 `[回执]`，说明这张图就是动作后的结果画面。
+动作成功回“已执行”，默认附动作结束后的结果图；带 `expect` 时根据当前动作的验收结果写“已执行，expect 通过”“已执行，验收状态未确认”，验收未通过时按失败回执写明原因（不会自动继续执行下一步）。失败回执以 `[意图] 结果: 失败` 开头并附原因。成功回执带图时会附一行 `[回执]`，说明这张图就是动作后的结果画面。
 
 底层的 `screen_*`、`whale_playbook_*`、`whale_app` 动作仍然保留，但不再作为顶层 action 直接暴露；正常任务使用高层意图，只有高层覆盖不到时才走 `advanced`。
 
@@ -188,10 +188,6 @@ whale({ action: "observe", args: { tileIds: ["r2c2"] } })
 | `playbookDir` | `$DSH_HOME/whale-eye/playbooks` | playbook 存储目录；没有 `DSH_HOME` 时用 `~/.dsh/whale-eye/playbooks` |
 | `playbookReminder` | `true` | 在屏幕结果里附带简短的 playbook 提醒 |
 | `playbookMaintenanceReminder` | `true` | 本轮执行过实际桌面操作、自然停下时，用独立的 `turn-stopping` steer 追加一次 playbook 维护提醒；不写进动作回执 |
-| `asyncLookahead` | `true` | 带 `expect` 的动作是否启用后台下一步预测 |
-| `asyncLookaheadMaxSteps` | `4` | 一次工具调用最多连续执行几步（含当前动作） |
-| `asyncLookaheadTimeoutMs` | `10000` | 后台预测的超时时间（毫秒） |
-| `asyncLookaheadNextSettleMs` | `300` | 每执行完一个预测动作后等待多久再截图验收 |
 | `mode` | `default` | 回执模式：`default` 或 `continuous` |
 
 ## 程序性记忆：playbook
@@ -209,19 +205,37 @@ playbook 里应写语义目标，不写绝对坐标。`prep` 只能包含低风�
 
 收尾维护不附加在工具回执里。本轮只要调用过鲸眼的实际桌面操作（点击、输入、按键、拖动或应用控制等），宿主触发 `agent/turn-stopping` 时会检查待维护状态：若还没成功 `save`、`note` 或 `delete`，插件用 `agent.steer` 追加一条独立的 `<system-reminder>` 消息。它发生在本轮首次最终回复提交之后、回合真正关闭之前，会让同一用户回合再走一步：模型判断流程可复用就补记，没有新经验或仍在等主人就直接结束。每个回合最多提醒一次，被取消或没有 `steer` 的宿主不追发；扫描观察、纯滚动、读取 playbook 和准备动作不会触发。可用 `playbookMaintenanceReminder: false` 关闭。
 
-## 异步下一步预测（实验性）
+## 动作结果验收（expect）
 
-顶层 `click`、`type`、`key`、`scroll`、`drag` 可以传 `purpose` 和 `expect`。`expect` 是动作成功后的验收条件，支持 `resultOk`、区域变化／不变、文字出现／消失、窗口标题、文件存在／变化，以及 `all` / `any` / `not` 组合。
+顶层 `click`、`type`、`key`、`scroll`、`drag` 可以传 `purpose` 和 `expect`（底层 `screen_click`、`screen_move`、`screen_drag`、`screen_scroll`、`screen_type`、`screen_key`、`screen_hotkey` 同样支持）。`expect` 是**当前动作**成功后的验收条件，支持 `resultOk`、`regionChanged` / `regionUnchanged`、`textVisible` / `textGone`、`windowTitle`、`fileExists` / `fileChanged`，以及 `all` / `any` / `not` 组合。
 
-传入 `expect` 后，插件会在当前动作执行的同时，用同一个模型路由在后台预测一个低风险下一步；当前动作通过验收后，再执行预测到的动作，并继续预测，直到没有下一步、超时、验收失败或安全策略拒绝。
+传入 `expect` 后，插件只做「执行当前这一次动作 → 等 `observeDelayMs` 稳定 → 抓结果图验收」：
 
-- 预测默认使用最低 reasoning effort，并限制输出长度；需要当前模型路由支持图片输入。
-- 默认最多 4 步（含当前动作），可用 `asyncLookahead:false` 关闭。
-- 预测动作默认只允许移动、滚动、安全导航键，以及写了安全 `purpose` 的左键单击；输入、拖拽、组合键、序列和控件动作会被拒绝。
-- 预测坐标会在当前动作后检查目标区域是否发生明显变化；变化过大就直接丢弃，不点击旧坐标。
-- 当前只接入直接输入类动作；`advanced` 的 `screen_sequence`、`screen_act`，以及 `type` 的自动聚焦步骤不会启动预测。
+- 验收通过：回执写「已执行，expect 通过」，并附动作后的结果图。
+- 验收未通过：回执以 `[意图] 结果: 失败` 开头并写明验收原因；动作本身失败时不做验收，直接返回动作失败原因。
+- 验收条件格式不合法：拒绝执行动作（回执以 `未执行：expect 参数不合法` 说明原因），避免误点；动作前抓不到画面则退回普通执行，回执写「已执行，验收状态未确认」。
+- 插件**不会**在后台预测下一步，也**不会**自动替你点击或输入后续动作；下一步始终由模型看完结果后自己决定。
+- `click` 的 `desktopIcon` 快速同步回执不使用 `expect`；高级 `screen_sequence` / `screen_act` 不走这层验收。
 
-它会多调用一次模型，产生额外 token；最适合确定性强、下一步可以预测的连续动作。
+## 任务栏闪动模块（taskbar-ping）
+
+原独立插件 `dsh-taskbar-ping` 已作为内置模块合并进本包，作为一个独立组件 `taskbar-ping`（模块路径 `dsh-whale-eye/taskbar-ping`）随鲸眼加载。它只负责提醒，和 `whale` 工具互不干扰：
+
+- 一轮回答结束（先进入过 `running` 再变回 `idle`），或模型调用 `ask_user_question` 向你提问时，让 DSH 的任务栏按钮闪一下；插件刚加载、本来就空闲时不会白闪。
+- 窗口已经在前台时不闪；默认闪 1 次，两次闪烁之间至少隔 1500ms（回合结束和提问共用同一个间隔）。
+- Host 进程通过 `src/taskbar-ping-flash.ps1` 调用 Windows `FlashWindowEx`；调用失败只忽略，绝不阻塞提问或回合。
+- 在插件详情页「包含的组件」里可以单独关闭 `taskbar-ping` 而不影响鲸眼；也可在 `cordis.patch.yml` 针对 `id: taskbar-ping` 配置：
+
+```yaml
+- id: taskbar-ping
+  config:
+    enabled: true        # 总开关
+    count: 1             # 每次闪几下
+    minIntervalMs: 1500  # 两次闪烁的最小间隔
+    processName: DeepSeek Harness # 目标窗口所属进程名
+```
+
+如果同时安装了旧的独立插件 `dsh-taskbar-ping`，请卸载旧插件，避免同一个 `taskbar-ping` 组件或同一提醒触发两次。
 
 ## 原生控件和底层动作
 
@@ -250,11 +264,11 @@ playbook 里应写语义目标，不写绝对坐标。`prep` 只能包含低风�
 - 备选模式的 GDI 截图对 GPU 独占全屏可能无效；连续模式使用 DXGI，不可用时回退 GDI。
 - 主动注入不会中断模型当前回答或正在执行的工具步骤，只会在下一步进入；但会用 `agent.steer` 主动唤醒空闲模型，不再等模型先发动作。它也不会更新 `imgX/imgY` 基准。
 - 主动观察按整屏缩略图做变化检测，后台动画、光标闪烁等也可能被当成变化。
-- 异步预测会增加模型调用和 token；预测失败或超时不会让当前动作重试。
+- `expect` 只做当前动作的一次结果验收，不会自动执行下一步，也不会因为验收失败自动重试或补点。
 - 动作回执默认附图，会增加图片 token；取图前的等待也会让每次动作多花一点时间。
 
 ## 许可
 
 MIT
 
-版本：0.7.2-OB
+版本：0.7.2-OC

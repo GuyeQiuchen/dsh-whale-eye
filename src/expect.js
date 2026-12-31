@@ -1,7 +1,7 @@
 // Expectation verifier for desktop actions.
 //
 // An expectation describes what must be true AFTER an action. Verifiers are
-// pure over explicit snapshots so the async lookahead path can be tested
+// pure over explicit snapshots so current-action verification can be tested
 // without Windows. Coordinates for regions and OCR lines are screen pixels.
 
 import { stat } from 'node:fs/promises'
@@ -219,11 +219,6 @@ function changedFraction(before, after, expectation) {
   }
   if (samples === 0) return { ok: false, reason: '区域太小，未采样到像素' }
   return { ok: true, changedFraction: changed / samples }
-}
-
-/** Expose the frame-region diff for callers that need a freshness guard. */
-export function regionChangeInfo(before, after, expectation) {
-  return changedFraction(before, after, expectation)
 }
 
 function getTitle(snapshot) {

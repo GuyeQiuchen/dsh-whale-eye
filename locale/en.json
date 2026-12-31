@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Whale Eye (dsh-whale-eye)",
+    "description": "Projectable, continuous screen eyes and hands for DeepSeek Harness: a single whale tool with high-level intents that compose target finding, scrolling, mouse movement, actions, expectation checks and receipts inside the plugin, plus app lifecycle control, UI Automation, OCR and a built-in taskbar-flash reminder module."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Taskbar ping",
+    "description": "Flashes the taskbar button when a reply finishes or the model asks you a question, like a chat app's new-message hint; it stays quiet while the window is already in front."
+  }
+}

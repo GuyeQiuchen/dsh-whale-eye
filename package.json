@@ -1,17 +1,24 @@
 {
   "name": "dsh-whale-eye",
-  "version": "0.7.2-OB",
-  "description": "Projectable, continuous screen eyes and hands for DeepSeek Harness: a single whale tool with high-level intents that compose target finding, scrolling, mouse movement, actions and receipts inside the plugin; app lifecycle control (list/open/focus/close) through Windows APIs, desktop-icon name and rectangle enumeration, 720p screenshots, native-resolution tiles, optional changed-tile injection, a persistent playbook skill with low-risk prep actions and a one-time turn-end maintenance reminder, human-like mouse and scroll motion, exact pixel-to-screen mapping, UI Automation controls, Windows OCR, precise actions, and 5fps continuous capture.",
+  "version": "0.7.2-OC",
+  "description": "Projectable, continuous screen eyes and hands for DeepSeek Harness: a single whale tool with high-level intents that compose target finding, scrolling, mouse movement, actions, expectation checks and receipts inside the plugin; app lifecycle control (list/open/focus/close) through Windows APIs, desktop-icon name and rectangle enumeration, 720p screenshots, native-resolution tiles, optional changed-tile injection, a persistent playbook skill with low-risk prep actions and a one-time turn-end maintenance reminder, human-like mouse and scroll motion, exact pixel-to-screen mapping, UI Automation controls, Windows OCR, precise actions, 5fps continuous capture, and a built-in taskbar-flash reminder module.",
   "type": "module",
   "main": "src/index.js",
   "exports": {
     ".": "./src/index.js",
+    "./taskbar-ping": "./src/taskbar-ping.js",
+    "./taskbar-ping/locale/*.json": "./locale/taskbar-ping/*.json",
+    "./taskbar-ping/icon": "./src/taskbar-ping-icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "src",
+    "locale",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "icon.svg"
   ],
   "keywords": [
     "dsh",
@@ -56,5 +63,6 @@
   "homepage": "https://github.com/GuyeQiuchen/dsh-whale-eye#readme",
   "bugs": {
     "url": "https://github.com/GuyeQiuchen/dsh-whale-eye/issues"
-  }
+  },
+  "icon": "icon.svg"
 }

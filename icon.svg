@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="鲸眼">
+  <path d="M31.5 2.4V33.5" stroke="#4A5699" stroke-width="3.3" stroke-linecap="round"/>
+  <path d="M4.5 2.4V33.5" stroke="#C45FA0" stroke-width="3.3" stroke-linecap="round"/>
+  <path d="M4.5 2.4H31.5" stroke="#6277BA" stroke-width="3.3" stroke-linecap="round"/>
+  <path d="M4.5 33.5H31.5" stroke="#C45FA0" stroke-width="3.3" stroke-linecap="round"/>
+  <path d="M11 10.6H17.5" stroke="#F39A2B" stroke-width="3.3" stroke-linecap="round"/>
+  <rect x="8.6" y="13.5" width="12.4" height="9.2" rx="2.4" fill="#6277BA"/>
+  <path d="M21.2 16.3L27.4 13.2C28 12.9 28.2 13.1 28.2 13.8V22.4C28.2 23.1 28 23.3 27.4 23L21.2 19.9Z" fill="#E5594F"/>
+  <circle cx="12" cy="18.1" r="1.7" fill="#F0D043"/>
+  <path d="M12 27.8H24" stroke="#F0D043" stroke-width="3.3" stroke-linecap="round"/>
+</svg>

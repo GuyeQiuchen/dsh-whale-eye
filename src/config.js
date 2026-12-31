@@ -1,7 +1,7 @@
 /**
  * 配置归一化：宿主配置、手工改配置或旧版配置里可能出现空串、NaN、越界值。
  * 所有数值在这里统一回落默认值并钳制到安全范围，避免 NaN 沿热路径扩散
- * （例如异步预测步数变成 NaN 会让步数上限失效）。
+ * （例如主动观察间隔变成 NaN 会让取帧节流失效）。
  */
 export const DEFAULT_CONFIG = Object.freeze({
   shotDir: '',
@@ -11,10 +11,6 @@ export const DEFAULT_CONFIG = Object.freeze({
   playbookDir: '',
   playbookReminder: true,
   playbookMaintenanceReminder: true,
-  asyncLookahead: true,
-  asyncLookaheadMaxSteps: 4,
-  asyncLookaheadTimeoutMs: 10000,
-  asyncLookaheadNextSettleMs: 300,
   mode: 'default',
 })
 
@@ -48,12 +44,8 @@ export function normalizeConfig(config) {
     mode: typeof merged.mode === 'string' ? merged.mode : DEFAULT_CONFIG.mode,
     playbookReminder: merged.playbookReminder !== false,
     playbookMaintenanceReminder: merged.playbookMaintenanceReminder !== false,
-    asyncLookahead: merged.asyncLookahead !== false,
     observeDelayMs: clampInt(merged.observeDelayMs, DEFAULT_CONFIG.observeDelayMs, 0, 600000),
     activeObserveMs: clampInt(merged.activeObserveMs, DEFAULT_CONFIG.activeObserveMs, 0, 60000),
     activeObservePollMs: clampInt(merged.activeObservePollMs, DEFAULT_CONFIG.activeObservePollMs, 100, 60000),
-    asyncLookaheadMaxSteps: clampInt(merged.asyncLookaheadMaxSteps, DEFAULT_CONFIG.asyncLookaheadMaxSteps, 1, 12),
-    asyncLookaheadTimeoutMs: clampInt(merged.asyncLookaheadTimeoutMs, DEFAULT_CONFIG.asyncLookaheadTimeoutMs, 1000, 60000),
-    asyncLookaheadNextSettleMs: clampInt(merged.asyncLookaheadNextSettleMs, DEFAULT_CONFIG.asyncLookaheadNextSettleMs, 0, 60000),
   }
 }

@@ -49,10 +49,7 @@ import {
   formatOcrSection,
 } from './look.js'
 import { framesChanged, receiptOutput, saveImageFromPng } from './receipt.js'
-import { runLookaheadPipeline } from './lookahead.js'
-import { checkExpectation, expectationNeeds, validateExpectation, regionChangeInfo } from './expect.js'
-import { assessPredictedAction } from './lookahead-safety.js'
-import { predictNextAction } from './predictor.js'
+import { checkExpectation, expectationNeeds, validateExpectation } from './expect.js'
 import { createPreparation } from './prepare.js'
 import { createWhaleEngine } from './engine.js'
 import { normalizeConfig } from './config.js'
@@ -82,47 +79,6 @@ export function actionReceiptPlan(args, config = {}) {
   const activeObserveMs = Math.max(0, Math.min(60000, Number(config?.activeObserveMs ?? 0) || 0))
   const activeObserve = args?.observe !== false && activeObserveMs > 0
   return { image, activeObserve, captureBefore: image || activeObserve }
-}
-
-function compactActionArgs(args) {
-  try {
-    const text = JSON.stringify(args ?? {})
-    return text.length > 240 ? `${text.slice(0, 239)}…` : text
-  } catch { return '{}' }
-}
-
-/**
- * 把异步预测链的执行结果拼成回执尾注（纯函数，便于回归测试）。
- * 区分“当前动作 expect 未通过”“当前动作本身未成功”“预测步骤失败”三种情况，
- * 避免第二步验收失败时误报成当前动作失败。
- */
-export function appendLookaheadNotes(initialText, records, stoppedReason, { hasExpect = false } = {}) {
-  let text = initialText
-  const chain = records.slice(1)
-  if (chain.length > 0) {
-    const list = chain.map((item) => `${item.action.tool}${compactActionArgs(item.action.args)}`).join('；')
-    text += `\n[异步预测] 已继续执行 ${chain.length} 步：${list}`
-  }
-  const first = records[0]?.result
-  const last = records.at(-1)?.result
-  if (stoppedReason === 'verification-failed') {
-    if (records.length > 1) {
-      text += '\n[异步预测] 预测步骤的 expect 未通过，已停止。'
-    } else if (first?.ok === false && first?.toolResult !== undefined) {
-      text += '\n[异步预测] 当前动作未成功，未继续执行下一步。'
-    } else {
-      text += '\n[异步预测] 当前动作的 expect 未通过，未继续执行下一步。'
-    }
-  } else if (stoppedReason === 'execute-failed') {
-    const reason = typeof last?.error === 'string' && last.error ? `（${last.error}）` : ''
-    text += `\n[异步预测] 下一步执行失败${reason}，已停止。`
-  }
-  if (hasExpect && records.length > 0) {
-    const firstOk = first?.ok === true
-    const firstVerificationFailed = records.length === 1 && stoppedReason === 'verification-failed'
-    if (firstOk && !firstVerificationFailed) text += '\n[验收] expect 通过'
-  }
-  return text
 }
 
 function tryGrabFrameRgb() {
@@ -1613,18 +1569,18 @@ export function createTools(ctx, config, hooks = {}) {
     },
   })
 
-  const LOOKAHEAD_ACTION_NAMES = new Set([
+  const EXPECT_ACTION_NAMES = new Set([
     'screen_click', 'screen_move', 'screen_drag', 'screen_scroll',
     'screen_type', 'screen_key', 'screen_hotkey',
   ])
-  const LOOKAHEAD_DESCRIPTION_SUFFIX = ' 可选 purpose（这一步要做什么）和 expect（动作成功后的验收条件）。提供 expect 后，插件会验证当前动作，并在这期间后台预测、自动执行低风险下一步；不要自己再写下一步。回执带图时，那张图就是动作后的结果画面，可直接判断，不要仅为确认再截屏。'
-  const LOOKAHEAD_EXPECT_PARAM = {
+  const EXPECT_DESCRIPTION_SUFFIX = ' 可选 purpose（这一步要做什么）和 expect（动作成功后的验收条件，只对当前动作验收一次，不自动执行下一步）。回执带图时，那张图就是动作后的结果画面，可直接判断，不要仅为确认再截屏。'
+  const EXPECT_PARAM = {
     type: 'object',
     additionalProperties: true,
-    description: '可选：动作成功后的验收条件。支持 resultOk、regionChanged / regionUnchanged、textVisible / textGone、windowTitle、fileExists / fileChanged，以及 all / any / not；提供后启用异步下一步预测。',
+    description: '可选：动作成功后的验收条件。支持 resultOk、regionChanged / regionUnchanged、textVisible / textGone、windowTitle、fileExists / fileChanged，以及 all / any / not。',
   }
 
-  function stripLookaheadArgs(args) {
+  function stripExpectArgs(args) {
     const next = { ...(args ?? {}) }
     delete next.expect
     delete next.purpose
@@ -1643,12 +1599,6 @@ export function createTools(ctx, config, hooks = {}) {
     // 成功回执首行是“已点击/已输入/...”这类结果；目标名或控件名里出现“失败/无法”不能算操作失败。
     if (firstLine.startsWith('已')) return false
     return /(失败|未找到|未点击|未执行|未能|不支持|只能选一种|不完整|无法|没有可用|拒绝|路径不存在)/.test(text)
-  }
-
-  async function attachLookaheadFrame(exec, frame, name) {
-    if (!frame) return null
-    const saved = saveFramePng(frame, name)
-    return await attachPng(exec, saved.path, name)
   }
 
   async function snapshotForExpectation(frame, title, needs) {
@@ -1686,96 +1636,19 @@ export function createTools(ctx, config, hooks = {}) {
     return snapshot
   }
 
-  /** Run only the low-risk tools the prediction policy may allow. */
-  function runPredictedAction(action, exec, mapping) {
-    if (!mapping) throw new Error('预测动作没有可用画面映射')
-    const args = { ...(action.args ?? {}) }
-    const tool = action.tool
-    if (tool === 'screen_scroll') {
-      const point = scrollAt(mapping, args, { deltaY: args.deltaY, deltaX: args.deltaX })
-      return `预测滚动 (${point.x}, ${point.y})，deltaY=${args.deltaY ?? 0}`
-    }
-    if (tool === 'screen_move') {
-      const point = moveTo(mapping, args)
-      return `预测移动鼠标到 (${point.x}, ${point.y})`
-    }
-    if (tool === 'screen_key') {
-      pressKeyName(args.key, { count: args.count })
-      return `预测按键 ${args.key}${args.count && Number(args.count) > 1 ? ` ×${args.count}` : ''}`
-    }
-    if (tool === 'screen_click') {
-      let clickArgs = args
-      let detail = ''
-      if (args.ref !== undefined) {
-        if (['x', 'y', 'imgX', 'imgY'].some((key) => args[key] !== undefined)) {
-          throw new Error('预测点击的 ref 和坐标不能同时给')
-        }
-        const resolved = resolveControlRef(exec, args.ref)
-        if (resolved.error) throw new Error(resolved.error)
-        const current = foregroundWindow()
-        if (resolved.entry.windowTitle && current?.title && resolved.entry.windowTitle !== current.title) {
-          throw new Error('预测点击的控件来自另一个窗口')
-        }
-        clickArgs = { ...args, x: resolved.ref.x, y: resolved.ref.y }
-        delete clickArgs.imgX
-        delete clickArgs.imgY
-        detail = ` ${resolved.ref.id} ${resolved.ref.name || ''}`.trimEnd()
-      }
-      if (args.window) {
-        const w = windowHandleByTitle(args.window)
-        if (!w) throw new Error(`预测点击找不到窗口「${args.window}」`)
-        if (!focusWindow(w.handle ?? w)) throw new Error(`预测点击无法聚焦窗口「${args.window}」`)
-      }
-      const point = clickAt(mapping, clickArgs, { button: args.button, count: args.count })
-      return `预测单击 (${point.x}, ${point.y})${detail}`
-    }
-    throw new Error(`预测动作执行器不支持 ${tool}`)
-  }
-
-  /**
-   * A predicted coordinate is based on the screen before the current action.
-   * After that action settles, reject it if the target area changed enough
-   * that the old coordinate may no longer point at the same control.
-   */
-  async function predictedActionStillFresh(action, previousResult) {
-    if (action?.origin !== 'predicted') return true
-    if (action.tool !== 'screen_click' && action.tool !== 'screen_scroll') return true
-    if (!previousResult?.beforeFrame || !previousResult?.afterFrame) return false
-    const args = action.args ?? {}
-    let point = null
-    if (Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y))) {
-      point = { x: Number(args.x), y: Number(args.y) }
-    } else if (Number.isFinite(Number(args.imgX)) && Number.isFinite(Number(args.imgY)) && previousResult.afterFrame.mapping) {
-      const converted = imageToScreen(previousResult.afterFrame.mapping, Number(args.imgX), Number(args.imgY))
-      point = { x: converted.x, y: converted.y }
-    } else if (args.ref !== undefined) {
-      const resolved = resolveControlRef(exec, args.ref)
-      if (resolved.error) return false
-      point = { x: resolved.ref.x, y: resolved.ref.y }
-    }
-    if (!point) return false
-    const region = {
-      x: point.x - 40, y: point.y - 40, width: 80, height: 80,
-    }
-    const before = await snapshotForExpectation(previousResult.beforeFrame, previousResult.beforeTitle, { ocr: false })
-    const after = await snapshotForExpectation(previousResult.afterFrame, previousResult.afterTitle, { ocr: false })
-    const info = regionChangeInfo(before, after, { region, pixelThreshold: 30 })
-    if (!info.ok) return false
-    return info.changedFraction < 0.08
-  }
-
-  function withLookahead(tool) {
-    if (!LOOKAHEAD_ACTION_NAMES.has(tool.name) || config.asyncLookahead === false) return tool
+  /** 只给当前动作做一次 expect 验收；不做后台预测，也不自动继续执行后续动作。 */
+  function withExpectVerification(tool) {
+    if (!EXPECT_ACTION_NAMES.has(tool.name)) return tool
     const originalExecute = tool.execute
     return {
       ...tool,
-      description: `${tool.description}${LOOKAHEAD_DESCRIPTION_SUFFIX}`,
-      parameters: addLookaheadParameters(tool.parameters, {
-        purpose: { type: 'string', description: '可选：这一步要做什么；预测执行点击时必须能说明意图' },
-        expect: LOOKAHEAD_EXPECT_PARAM,
+      description: `${tool.description}${EXPECT_DESCRIPTION_SUFFIX}`,
+      parameters: addExpectParameters(tool.parameters, {
+        purpose: { type: 'string', description: '可选：这一步要做什么' },
+        expect: EXPECT_PARAM,
       }),
       async execute(args, exec) {
-        const originalArgs = stripLookaheadArgs(args)
+        const originalArgs = stripExpectArgs(args)
         const expect = args?.expect
         if (expect === undefined || expect === null) {
           return originalExecute.call(tool, originalArgs, exec)
@@ -1787,139 +1660,62 @@ export function createTools(ctx, config, hooks = {}) {
         }
         const initialFrame = tryGrabFrameRgb()
         if (!initialFrame) return originalExecute.call(tool, originalArgs, exec)
-        const initialImage = await attachLookaheadFrame(exec, initialFrame, 'lookahead-before')
-        if (!initialImage) return originalExecute.call(tool, originalArgs, exec)
 
-        const actionArgs = originalArgs
-        const currentAction = {
-          tool: tool.name,
-          args: actionArgs,
-          expect,
-          origin: 'current',
-          ...(typeof args.purpose === 'string' && args.purpose.trim() ? { purpose: args.purpose.trim() } : {}),
-        }
         const startedAt = Date.now()
-        let latestFrame = initialFrame
-        let actionStarted = false
-        let executedToolResult = null
-        let actionFailed = false
-        let actionError = null
-        let pipeline
-        try {
-          pipeline = await runLookaheadPipeline({
-            firstAction: currentAction,
-            predictionTimeoutMs: config.asyncLookaheadTimeoutMs,
-            maxSteps: config.asyncLookaheadMaxSteps,
-            signal: exec?.signal,
-            predictNext: async (action, { signal }) => {
-              if (!latestFrame) return null
-              const image = latestFrame === initialFrame
-                ? initialImage
-                : await attachLookaheadFrame(exec, latestFrame, 'lookahead-predict')
-              if (!image) return null
-              return await predictNextAction({
-                ctx, exec, currentAction: action, image,
-                mapping: latestFrame.mapping,
-                policy: {},
-                signal,
-                logger: ctx.logger,
-              })
-            },
-            execute: async (action) => {
-              const stepStartedAt = Date.now()
-              const beforeFrame = latestFrame
-              const beforeTitle = foregroundWindow()?.title ?? null
-              let toolResult
-              let ok
-              let settleMs
-              if (action.origin === 'predicted') {
-                // 预测动作执行失败时直接抛出，由 pipeline 记为 execute-failed；
-                // 避免把执行失败误当成 expect 验收失败继续走验收流程。
-                const detail = runPredictedAction(action, exec, beforeFrame?.mapping)
-                toolResult = { text: `[异步预测] ${detail}` }
-                ok = true
-                settleMs = config.asyncLookaheadNextSettleMs
-              } else {
-                actionStarted = true
-                try {
-                  toolResult = await originalExecute.call(tool, { ...actionArgs, observe: false }, exec)
-                } catch (error) {
-                  actionFailed = true
-                  actionError = error
-                  throw error
-                }
-                executedToolResult = toolResult
-                settleMs = config.observeDelayMs
-                ok = !toolLooksFailed(toolResult)
-              }
-              await sleep(settleMs)
-              let afterFrame = tryGrabFrameRgb()
-              // Preserve the original receipt behavior for slow repaints: a
-              // short second look before deciding that nothing changed.
-              if (action.origin !== 'predicted' && afterFrame && beforeFrame && !framesChanged(beforeFrame, afterFrame)) {
-                await sleep(250)
-                const retry = tryGrabFrameRgb()
-                if (retry) afterFrame = retry
-              }
-              if (afterFrame) latestFrame = afterFrame
-              const afterTitle = foregroundWindow()?.title ?? null
-              return { toolResult, ok, beforeFrame, afterFrame, beforeTitle, afterTitle, startedAt: stepStartedAt }
-            },
-            verify: async (action, result) => {
-              // 当前动作本身没成功时，不再继续预测链，也不把失败说成“expect 未通过”。
-              if (result?.ok !== true) return { ok: false, reason: '当前动作执行失败' }
-              const needs = expectationNeeds(action.expect)
-              const before = await snapshotForExpectation(result.beforeFrame, result.beforeTitle, needs)
-              const after = await snapshotForExpectation(result.afterFrame, result.afterTitle, needs)
-              return await checkExpectation(action.expect, {
-                before,
-                after,
-                result: { ok: result.ok === true },
-                actionStartedAt: result.startedAt,
-              })
-            },
-            assessSafety: (action) => assessPredictedAction(action, {}),
-            isStillValid: (action, { previousResult }) => predictedActionStillFresh(action, previousResult),
-          })
-        } catch (error) {
-          ctx.logger?.warn?.(`[dsh-whale-eye] lookahead aborted: ${error?.message ?? error}`)
-          if (actionFailed) throw actionError
-          if (executedToolResult !== null) return executedToolResult
-          if (actionStarted) return { text: `动作已开始，但异步预测内部失败，未重试以避免重复操作：${error?.message ?? error}` }
-          if (exec?.signal?.aborted) return { text: '未执行：动作已取消（信号已中止）' }
-          return originalExecute.call(tool, originalArgs, exec)
+        const beforeTitle = foregroundWindow()?.title ?? null
+        const toolResult = await originalExecute.call(tool, { ...originalArgs, observe: false }, exec)
+        await sleep(config.observeDelayMs)
+        const actionOk = !toolLooksFailed(toolResult)
+        let afterFrame = tryGrabFrameRgb()
+        // 慢重绘画面保留一次 250ms 的确认帧，避免把正在变化的画面误判成未变化。
+        if (afterFrame && !framesChanged(initialFrame, afterFrame)) {
+          await sleep(250)
+          const retry = tryGrabFrameRgb()
+          if (retry) afterFrame = retry
         }
-        if (actionFailed) throw actionError
-        if (!pipeline || pipeline.executed.length === 0) {
-          // 取消/中止导致一步都没执行时，绝不能再回退执行原动作。
-          if (exec?.signal?.aborted || pipeline?.stoppedReason === 'aborted') {
-            return { text: '未执行：动作已取消（信号已中止）' }
+        const afterTitle = foregroundWindow()?.title ?? null
+
+        const out = typeof toolResult === 'object' && toolResult !== null
+          ? { ...toolResult, text: toolTextOf(toolResult) }
+          : { text: toolTextOf(toolResult) }
+        let text = out.text
+
+        if (actionOk) {
+          try {
+            const needs = expectationNeeds(expect)
+            const before = await snapshotForExpectation(initialFrame, beforeTitle, needs)
+            const after = await snapshotForExpectation(afterFrame, afterTitle, needs)
+            const checked = await checkExpectation(expect, {
+              before,
+              after,
+              result: { ok: true },
+              actionStartedAt: startedAt,
+            })
+            if (checked?.ok === true) {
+              text += '\n[验收] expect 通过'
+            } else {
+              text += `\n[验收] 当前动作的 expect 未通过${checked?.reason ? `：${checked.reason}` : ''}`
+            }
+          } catch (error) {
+            text += `\n[验收] expect 验收未完成，状态未确认（${error?.message ?? error}）`
           }
-          return originalExecute.call(tool, originalArgs, exec)
         }
-        const records = pipeline.executed
-        const first = records[0].result
-        const base = first?.toolResult
-        const out = typeof base === 'object' && base !== null
-          ? { ...base, text: toolTextOf(base) }
-          : { text: toolTextOf(base) }
-        let text = appendLookaheadNotes(out.text, records, pipeline.stoppedReason, { hasExpect: Boolean(args?.expect) })
+
         const plan = actionReceiptPlan(args, config)
-        if (latestFrame) {
+        if (afterFrame) {
           if (plan.image) {
-            const changed = framesChanged(initialFrame, latestFrame)
+            const changed = framesChanged(initialFrame, afterFrame)
             if (changed) {
-              const saved = saveFramePng(latestFrame, `after-${tool.name}`)
+              const saved = saveFramePng(afterFrame, `after-${tool.name}`)
               const image = await attachPng(exec, saved.path, `after-${tool.name}`)
-              last = { mapping: latestFrame.mapping, screenW: latestFrame.screenW, screenH: latestFrame.screenH }
+              last = { mapping: afterFrame.mapping, screenW: afterFrame.screenW, screenH: afterFrame.screenH }
               if (image) out.image = image
-              else text += `\n截图: ${saved.path}（${latestFrame.width}x${latestFrame.height}）`
+              else text += `\n截图: ${saved.path}（${afterFrame.width}x${afterFrame.height}）`
             } else {
               delete out.image
             }
-            startActiveObservation(exec, latestFrame, tool.name, startedAt)
+            startActiveObservation(exec, afterFrame, tool.name, startedAt)
           } else if (plan.activeObserve) {
-            // 文本回执没有给模型看结果图：用动作前画面作为基线继续观察，让后续变化通过瓦片注入。
             startActionObservation(exec, initialFrame, tool.name, startedAt)
           }
         }
@@ -1929,7 +1725,7 @@ export function createTools(ctx, config, hooks = {}) {
     }
   }
 
-  function addLookaheadParameters(parameters, extras) {
+  function addExpectParameters(parameters, extras) {
     if (parameters && parameters.type === 'object' && parameters.properties) {
       return {
         ...parameters,
@@ -1964,7 +1760,7 @@ export function createTools(ctx, config, hooks = {}) {
     modeTool,
     playbookListTool, playbookGetTool, playbookSaveTool, playbookNoteTool, playbookDeleteTool, playbookApplyTool,
   ]
-  const wrappedTools = baseTools.map(withLookahead)
+  const wrappedTools = baseTools.map(withExpectVerification)
   return [createWhaleEngine({
     primitives: wrappedTools,
     onExecuted: (info) => {
